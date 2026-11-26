@@ -1,0 +1,41 @@
+{
+  "seed": 0,
+  "git_commit": "nogit",
+  "hardware": "macOS-27.0-arm64-arm-64bit | arm64 arm | python 3.11.18 | torch 2.15.0 | device mps",
+  "model": "object_cnn",
+  "num_params": 389924,
+  "classes": [
+    "background",
+    "car",
+    "bus",
+    "motorcycle"
+  ],
+  "train_counts": [
+    16160,
+    3000,
+    10045,
+    2235
+  ],
+  "val_counts": [
+    3846,
+    3000,
+    670,
+    158
+  ],
+  "normalize": {
+    "mean": [
+      0.24201320070889293,
+      0.24903288381147087,
+      0.24577638232972537
+    ],
+    "std": [
+      0.25549471467251056,
+      0.25757610027740874,
+      0.2558068017949283
+    ]
+  },
+  "best_epoch": 21,
+  "best_val_f1": 0.7417405320218762,
+  "epochs_run": 30,
+  "total_sec": 694.0658088329947
+}

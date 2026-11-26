@@ -1,0 +1,38 @@
+# Environments and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.gradio/
+
+# Datasets and everything derived from them (TuSimple / BDD100K licenses: do not redistribute)
+data/
+cache/
+samples/*.jpg
+docs/examples/
+docs/gui_screenshot.png
+docs/gui_auto_screenshot.png
+annotations/tusimple_boxes_check*.jpg
+
+# Model weights, run artifacts, logs (results tables are kept, see below)
+runs/**
+!runs/*/
+!runs/*/metrics.md
+!runs/*/metrics.json
+!runs/*/curves.png
+!runs/*/curves.csv
+!runs/*/confusion_*.png
+!runs/*/meta.json
+!runs/*/config.yaml
+*.pt
+*.pth
+*.npz
+*.zip
+logs/
+
+# Course material and local secrets
+docs/brief.txt
+.env
+*.token
+kaggle.json

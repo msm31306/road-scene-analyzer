@@ -1,0 +1,11 @@
+# Manual corrections from the contact-sheet spot check, applied by tools/pseudo_label_boxes.py.
+# Each row matches the output box of the same image with the highest IoU (must be >= 0.5).
+# action: drop | relabel (label -> new_label) | add (new box with new_label).
+# new_label other_vehicle is outside object.classes, so it is counted as unscored, like truck.
+image_id,x,y,width,height,action,new_label,note
+clips/0530/1492626328182638628_0/20.jpg,859.0,25.4,416.5,387.2,relabel,other_vehicle,fifth-wheel RV trailer detected as bus
+clips/0530/1492626329051620125_0/20.jpg,885.8,4.5,391.8,438.8,relabel,other_vehicle,same RV trailer one frame-clip later detected as bus
+clips/0531/1492627610474600372/20.jpg,899.2,1.6,380.8,461.2,relabel,other_vehicle,class-A motorhome detected as bus
+clips/0601/1494452569511277852/20.jpg,0.5,250.7,53.9,127.2,drop,,second box on upper part of the same cut-off car at left edge (duplicate)
+clips/0601/1494452489546323547/20.jpg,338.1,232.1,29.4,29.2,relabel,bus,oncoming yellow school bus detected as truck (checked at 5x zoom)
+clips/0530/1492626353036397044_0/20.jpg,0.0,230.7,62.0,49.7,relabel,car,Jeep Wrangler (SUV) detected as truck

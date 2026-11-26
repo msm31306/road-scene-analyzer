@@ -1,0 +1,14 @@
+# Road-plane homography for the TuSimple camera (1280x720).
+# How the 4 src points were chosen (report this): from the TuSimple TRAIN labels only, we took the
+# median ego-lane x at rows y=420 and y=710 over all 3,626 labeled train frames (left 461/173.5,
+# right 863/1180), then widened the trapezoid sideways by 0.4 lane widths on
+# each side along the same perspective lines so both ego boundaries sit well inside the top view.
+# src x values outside 0..1279 are fine: the homography is defined by the plane, and the ROI is clipped
+# to the image. This replaces clicking with plt.ginput; `main.py pick-points` remains for other cameras.
+# Order: top-left, top-right, bottom-right, bottom-left (image px, origin top-left).
+src: [[300.2, 420], [1023.8, 420], [1582.6, 710], [-229.1, 710]]
+# Destination rectangle in the top view. Scale is arbitrary (no physical measurements);
+# with these points the ego boundaries land near x=142 and x=498, i.e. a lane is ~356 top-view px wide.
+dst: [[0, 0], [640, 0], [640, 720], [0, 720]]
+topview_wh: [640, 720]
+image_wh: [1280, 720]

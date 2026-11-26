@@ -1,0 +1,10 @@
+model: lane_cnn
+data: lane_patches
+epochs: 30
+batch: 128
+lr: 0.001
+weight_decay: 0.0001
+patience: 30
+augment: false
+seed: 0
+device: auto

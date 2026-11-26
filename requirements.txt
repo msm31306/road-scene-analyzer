@@ -1,0 +1,10 @@
+numpy
+scipy
+scikit-learn
+opencv-python-headless>=4.8,<5
+torch
+torchvision
+pandas
+pyyaml
+matplotlib
+pytest

@@ -1,0 +1,6 @@
+# Fixed camera for SYNTHETIC test images only (vanishing point near (640, 280), as drawn by
+# tests/fake_data.py). Kept separate from configs/camera_tusimple.yaml, which is fitted to real data.
+src: [[431, 420], [849, 420], [1280, 710], [0, 710]]
+dst: [[0, 0], [640, 0], [640, 720], [0, 720]]
+topview_wh: [640, 720]
+image_wh: [1280, 720]

@@ -1,0 +1,35 @@
+{
+  "seed": 0,
+  "git_commit": "nogit",
+  "hardware": "macOS-27.0-arm64-arm-64bit | arm64 arm | python 3.11.18 | torch 2.15.0 | device mps",
+  "model": "lane_cnn",
+  "num_params": 93601,
+  "classes": [
+    "no_lane",
+    "lane"
+  ],
+  "train_counts": [
+    183960,
+    70655
+  ],
+  "val_counts": [
+    33600,
+    12648
+  ],
+  "normalize": {
+    "mean": [
+      0.44158739046543644,
+      0.47116238255028986,
+      0.4471696815246529
+    ],
+    "std": [
+      0.14945901224550315,
+      0.16166165659153092,
+      0.1587420415291785
+    ]
+  },
+  "best_epoch": 30,
+  "best_val_f1": 0.945547877591313,
+  "epochs_run": 30,
+  "total_sec": 1407.4260078749976
+}
