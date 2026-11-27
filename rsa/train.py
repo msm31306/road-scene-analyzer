@@ -19,7 +19,7 @@ from sklearn.metrics import f1_score, precision_score, recall_score
 from torch import nn
 
 from rsa.models import (CLASSES, LANE_CLASSES, build_model, channel_stats, count_params,
-                        get_device, load_checkpoint, normalize_batch, predict_logits,
+                        get_device, load_checkpoint, load_logit_bias, normalize_batch, predict_logits,
                         save_checkpoint, to_unit_float)
 
 
@@ -77,17 +77,91 @@ def _load_split(data_dir, data, split):
         return z['x'], z['y'].astype(np.int64)
 
 
-def _loss_fn(is_lane, y_train, num_classes, device):
-    """Class-balanced loss from TRAIN counts only.
-    Object: CrossEntropy weight_c = N / (K * n_c) (inverse frequency, mean weight ~1 so the
-    loss scale and lr stay comparable to the unweighted case). Lane: pos_weight = neg/pos,
-    which makes positives and negatives contribute equally in total."""
-    counts = np.bincount(y_train, minlength=max(num_classes, 2)).astype(np.float64)
+def class_weights(y_train, num_classes, mode='inverse'):
+    """Per-class loss weights from TRAIN counts only -> float64 (K,) array, or None.
+
+    'inverse':      w_c = N / (K * n_c). Every class gets the same total weight, i.e. the
+                    loss behaves as if the classes were balanced (the E2/E3 setting).
+    'sqrt_inverse': w_c proportional to 1 / sqrt(n_c): half way (on a log scale) between
+                    no weighting and full balancing. Scaled so the average weight PER SAMPLE
+                    is 1, which keeps the loss scale (and so the lr) comparable.
+    'none':         None (plain, unweighted loss).
+    """
+    if mode == 'none':
+        return None
+    counts = np.maximum(np.bincount(y_train, minlength=num_classes)[:num_classes], 1).astype(np.float64)
+    if mode == 'inverse':
+        return len(y_train) / (num_classes * counts)
+    if mode == 'sqrt_inverse':
+        w = 1.0 / np.sqrt(counts)
+        return w * len(y_train) / (counts * w).sum()
+    raise ValueError(f'unknown class_weights {mode!r}')
+
+
+class FocalLoss(nn.Module):
+    """Focal loss (Lin et al. 2017): FL_i = w_{y_i} * (1 - p_i)^gamma * CE_i, with p_i the
+    softmax probability of the true class. (1 - p)^gamma shrinks the loss of samples the
+    model already gets right with high confidence, so the gradient concentrates on hard
+    (often rare or ambiguous) samples. Mean reduction divides by sum of w_{y_i}, exactly as
+    nn.CrossEntropyLoss does, so gamma = 0 gives the same number as CrossEntropyLoss."""
+
+    def __init__(self, gamma=2.0, weight=None, label_smoothing=0.0):
+        super().__init__()
+        self.gamma, self.label_smoothing = float(gamma), float(label_smoothing)
+        self.register_buffer('weight', weight)
+
+    def forward(self, logits, y):
+        # per-sample CE, already multiplied by w_{y_i} (and smoothed if label_smoothing > 0)
+        ce = F.cross_entropy(logits, y, weight=self.weight, reduction='none',
+                             label_smoothing=self.label_smoothing)
+        p_true = F.softmax(logits, 1).gather(1, y[:, None])[:, 0]
+        mod = (1.0 - p_true).clamp(min=0.0) ** self.gamma
+        denom = self.weight[y].sum() if self.weight is not None else ce.new_tensor(float(len(y)))
+        return (mod * ce).sum() / denom
+
+
+def _loss_fn(is_lane, y_train, num_classes, device, cfg_train=None):
+    """Loss from TRAIN counts only.
+
+    Lane: BCE with pos_weight = neg/pos (positives and negatives contribute equally in total).
+    Object, from cfg_train (defaults = the E2/E3 setting):
+      loss: ce | focal, focal_gamma (2.0), class_weights: inverse | sqrt_inverse | none,
+      label_smoothing (0.0).
+    """
+    cfg_train = cfg_train or {}
     if is_lane:
+        counts = np.bincount(y_train, minlength=2).astype(np.float64)
         pw = counts[0] / max(counts[1], 1.0)
         return nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pw], dtype=torch.float32, device=device))
-    w = len(y_train) / (num_classes * np.maximum(counts[:num_classes], 1.0))
-    return nn.CrossEntropyLoss(weight=torch.tensor(w, dtype=torch.float32, device=device))
+    w = class_weights(y_train, num_classes, cfg_train.get('class_weights', 'inverse'))
+    w = None if w is None else torch.tensor(w, dtype=torch.float32, device=device)
+    ls = float(cfg_train.get('label_smoothing', 0.0))
+    kind = cfg_train.get('loss', 'ce')
+    if kind == 'ce':
+        return nn.CrossEntropyLoss(weight=w, label_smoothing=ls)
+    if kind == 'focal':
+        return FocalLoss(float(cfg_train.get('focal_gamma', 2.0)), w, ls).to(device)
+    raise ValueError(f'unknown loss {kind!r}')
+
+
+def epoch_order(y_train_cpu, gen, sampler='shuffle', num_classes=None):
+    """Sample order for one epoch -> int64 CPU tensor of N indices (N = len(y_train_cpu)).
+
+    'shuffle':  a random permutation, every sample once (the E2/E3 setting).
+    'balanced': N indices drawn WITH replacement, each with probability proportional to
+                1 / n_{class}, so every class is drawn ~N/K times per epoch: rare classes
+                repeat, common ones are subsampled. Use it with class_weights: none, or
+                the imbalance is corrected twice.
+    Drawn on the CPU generator so the order is reproducible on every device.
+    """
+    n = len(y_train_cpu)
+    if sampler == 'shuffle':
+        return torch.randperm(n, generator=gen)
+    if sampler == 'balanced':
+        counts = torch.bincount(y_train_cpu, minlength=num_classes or 0).double()
+        p = 1.0 / counts.clamp(min=1)[y_train_cpu]           # per-sample probability (unnormalized)
+        return torch.multinomial(p, n, replacement=True, generator=gen)
+    raise ValueError(f'unknown sampler {sampler!r}')
 
 
 def _batch_loss(criterion, logits, y, is_lane):
@@ -120,7 +194,8 @@ def train(cfg_train, data_dir, run_dir, device=None):
     """Train one model and write its run folder.
 
     cfg_train: dict with model, data, epochs, batch, lr, weight_decay, patience, augment,
-    seed (optional: device, classes). Reads {data_dir}/{data}_{train,val}.npz.
+    seed (optional: device, classes; object models also loss, focal_gamma, class_weights,
+    label_smoothing, sampler, see _loss_fn and epoch_order; absent keys = E2/E3 setting). Reads {data_dir}/{data}_{train,val}.npz.
     Writes run_dir/best.pt (best val macro-F1), curves.csv, curves.png, config.yaml,
     meta.json. Returns a summary dict (best_epoch, best_val_f1, ..., paths).
     """
@@ -143,7 +218,9 @@ def train(cfg_train, data_dir, run_dir, device=None):
 
     model = build_model(name, num_classes).to(device)
     model.normalize = norm
-    criterion = _loss_fn(is_lane, y_tr, num_classes, device)
+    criterion = _loss_fn(is_lane, y_tr, num_classes, device, cfg_train)
+    sampler = cfg_train.get('sampler', 'shuffle')
+    y_tr_cpu = torch.from_numpy(y_tr)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg_train['lr']),
                             weight_decay=float(cfg_train['weight_decay']))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
@@ -154,7 +231,7 @@ def train(cfg_train, data_dir, run_dir, device=None):
     for epoch in range(1, epochs + 1):
         t0 = time.perf_counter()
         model.train()                                       # BN batch stats, dropout on
-        perm = torch.randperm(len(x_tr), generator=gen).to(device)
+        perm = epoch_order(y_tr_cpu, gen, sampler, num_classes).to(device)  # shuffle | balanced
         loss_sum = 0.0
         for i in range(0, len(perm), batch):
             idx = perm[i:i + batch]
@@ -236,27 +313,86 @@ def _hardware(device):
             f'python {platform.python_version()} | torch {torch.__version__} | device {device}')
 
 
-def predict(model, x_uint8, device, batch=512):
-    """uint8 (N, H, W, 3) BGR -> float32 numpy logits (N, C) (C=1 for the lane CNN).
-    Uses the normalization attached to the model (model.normalize)."""
-    return predict_logits(model, x_uint8, device, batch)
+def macro_f1_from_pred(y, pred, num_classes):
+    """Macro-F1 over classes 0..K-1 from int arrays (same value as sklearn f1_score with
+    average='macro', labels=range(K), zero_division=0), via one bincount: fast enough to
+    call thousands of times inside the bias search."""
+    cm = np.bincount(y * num_classes + pred, minlength=num_classes ** 2).reshape(num_classes, num_classes)
+    tp = np.diag(cm).astype(np.float64)
+    denom = cm.sum(0) + cm.sum(1)                           # (tp + fp) + (tp + fn)
+    f1 = np.where(denom > 0, 2 * tp / np.maximum(denom, 1), 0.0)
+    return float(f1.mean())
 
 
-def evaluate_split(weights_path, npz_path, device=None, batch=512):
-    """Score a cached split with a saved model.
+def tune_logit_bias(logits, y, grid=np.round(np.arange(-4.0, 4.01, 0.1), 2), rounds=3):
+    """Per-class additive logit bias b (K,) that maximizes macro-F1 of argmax(logits + b).
 
-    Returns (y_true int64 (N,), y_pred int64 (N,), scores float32 (N,)).
-    Lane: scores = P(lane), y_pred = scores > 0.5. Object: scores = max softmax prob,
-    y_pred = argmax class index in CLASSES order.
+    Why: training balanced the classes (inverse-frequency weights), so the model acts as if
+    every class were equally common, while val/test hold ~2% motorcycles and ~9% buses. A
+    per-class shift of the logits corrects that prior mismatch (logit adjustment) without
+    retraining. Coordinate ascent: b starts at 0, then each class c >= 1 in turn tries every
+    value in grid and keeps the best; class 0 stays 0 as the reference (only differences
+    between logits matter). A change is kept only if it STRICTLY raises macro-F1, so the
+    result is never worse than b = 0 on the data it is tuned on. Tune on VAL only.
+    Returns (bias float64 (K,), f1_before, f1_after).
     """
+    logits, y = np.asarray(logits, np.float64), np.asarray(y, np.int64)
+    k = logits.shape[1]
+    b = np.zeros(k)
+    f1_0 = best = macro_f1_from_pred(y, logits.argmax(1), k)
+    for _ in range(rounds):
+        changed = False
+        for c in range(1, k):
+            for v in grid:
+                trial = b.copy()
+                trial[c] = v
+                f = macro_f1_from_pred(y, (logits + trial).argmax(1), k)
+                if f > best + 1e-12:
+                    best, b, changed = f, trial, True
+        if not changed:
+            break
+    return b, f1_0, best
+
+
+def fit_logit_bias(weights_path, val_npz, device=None, batch=512):
+    """Tune the logit bias of one object checkpoint on the VAL split and store it next to the
+    weights as bias.json ({bias, classes, val_macro_f1_before, val_macro_f1_after, tuned_on}).
+    Evaluation applies it only when asked (make_crop_classifier(logit_bias='auto')),
+    so experiments that read plain argmax are unchanged. Returns the dict."""
     device = get_device(device if device is not None else 'auto')
     model, ckpt = load_checkpoint(weights_path, device)
-    with np.load(npz_path, allow_pickle=False) as z:
+    with np.load(val_npz, allow_pickle=False) as z:
         x, y = z['x'], z['y'].astype(np.int64)
-    logits = predict_logits(model, x, device, batch)
-    if ckpt['model_name'] == 'lane_cnn':
-        p = 1.0 / (1.0 + np.exp(-logits[:, 0]))
-        return y, (p > 0.5).astype(np.int64), p.astype(np.float32)
-    z = logits - logits.max(1, keepdims=True)
-    p = np.exp(z) / np.exp(z).sum(1, keepdims=True)
-    return y, p.argmax(1).astype(np.int64), p.max(1).astype(np.float32)
+    b, f0, f1 = tune_logit_bias(predict_logits(model, x, device, batch), y)
+    out = {'bias': b.tolist(), 'classes': list(ckpt['classes']), 'val_macro_f1_before': f0,
+           'val_macro_f1_after': f1, 'tuned_on': os.path.basename(val_npz)}
+    with open(os.path.join(os.path.dirname(weights_path), 'bias.json'), 'w') as f:
+        json.dump(out, f, indent=2)
+    return out
+
+
+# ---------------------------------------------------------------- temperature scaling (E6)
+
+def fit_temperature_file(weights_path, val_npz, device=None, batch=512, logit_bias='auto'):
+    """Fit one temperature T on the VAL logits of an object checkpoint (after adding the logit
+    bias resolved by load_logit_bias(weights_path, logit_bias), so T calibrates the scores the
+    app shows) and store it next to the weights as temperature.json ({temperature, logit_bias,
+    val_nll_before, val_nll_after, tuned_on}). Applied only on request
+    (make_crop_classifier(temperature='auto')). Returns the dict."""
+    from rsa import calibration
+    device = get_device(device if device is not None else 'auto')
+    model, _ = load_checkpoint(weights_path, device)
+    with np.load(val_npz, allow_pickle=False) as z:
+        x, y = z['x'], z['y'].astype(np.int64)
+    logits = predict_logits(model, x, device, batch).astype(np.float64)
+    bias = load_logit_bias(weights_path, logit_bias)
+    if bias is not None:
+        logits = logits + bias
+    t = calibration.fit_temperature(logits, y)
+    out = {'temperature': t, 'logit_bias': None if bias is None else [float(b) for b in bias],
+           'val_nll_before': calibration.nll(calibration.softmax(logits), y),
+           'val_nll_after': calibration.nll(calibration.softmax(logits, t), y),
+           'tuned_on': os.path.basename(val_npz)}
+    with open(os.path.join(os.path.dirname(weights_path), 'temperature.json'), 'w') as f:
+        json.dump(out, f, indent=2)
+    return out

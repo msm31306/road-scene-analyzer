@@ -7,8 +7,11 @@ Coordinate frames used in this file:
   top-view pixel is not a known number of centimetres. Only straightness and
   parallelism of lanes are meaningful there, not absolute distances.
 
-Lane model (TOP frame): x = a * y + b. x is written as a function of y because
+Lane model (TOP frame, lane.fit.model): 'line' x = a * y + b (default), or 'quadratic'
+x = a * y**2 + b * y + c for curves. A lane is a tuple of coefficients, highest power first
+((a, b) or (a, b, c), np.polyval order). x is written as a function of y because
 lanes are near-vertical in the top view; y = f(x) would need near-infinite slopes.
+sequence_step adds temporal smoothing over a clip (see the block comment above track_rows).
 Failure is a value: functions return None / nan / a status string instead of raising
 on bad images.
 """
@@ -20,6 +23,7 @@ import yaml
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.signal import find_peaks
 from sklearn.linear_model import LinearRegression, RANSACRegressor
+from sklearn.preprocessing import PolynomialFeatures
 
 SIDES = ('left', 'right')
 
@@ -168,8 +172,54 @@ def to_topview(img, mask, H_road, topview_wh):
 
 # ---------------------------------------------------------------- CNN seam (TOP frame)
 
+def patch_scores(top_img, top_mask, score_patches, cfg):
+    """Per-pixel CNN score map for the candidate mask. TOP frame. Shared by the hard and soft modes.
+
+    Inputs as patch_filter. Output: (score_map float32 (h, w), info dict). score_map holds, per
+    pixel, the MAX score over the scored cells covering it, and -inf where no scored cell covers
+    it (sparse area or image border). info has cells_total, cells_scored, pixels_before and
+    'scores' (the (N,) cell scores, for counting accepted cells).
+
+    - Cells of size x size with the given stride come from sliding_window_view (views,
+      no copies). Only cells with >= min_candidates candidate pixels are scored, all in
+      ONE batched call (one forward pass per image instead of hundreds).
+    """
+    pc = cfg['lane']['patch']
+    size, stride, k_min = int(pc['size']), int(pc['stride']), int(pc['min_candidates'])
+    binary = top_mask > 0
+    h, w = binary.shape
+    score_map = np.full((h, w), -np.inf, np.float32)
+    info = {'cells_total': 0, 'cells_scored': 0, 'pixels_before': int(binary.sum()),
+            'scores': np.zeros(0, np.float32)}
+    if h < size or w < size:
+        return score_map, info
+
+    # (gy, gx, size, size) grid of mask cells; counting via a view is cheap.
+    mcells = sliding_window_view(binary, (size, size))[::stride, ::stride]
+    counts = mcells.sum(axis=(2, 3))
+    gy, gx = np.nonzero(counts >= k_min)
+    info['cells_total'] = int(counts.size)
+    info['cells_scored'] = int(len(gy))
+    if len(gy):
+        # (gy, gx, 1, size, size, 3) -> pick scored cells -> contiguous (N, size, size, 3) batch
+        icells = sliding_window_view(top_img, (size, size, 3))[::stride, ::stride, 0]
+        batch = np.ascontiguousarray(icells[gy, gx]).astype(np.uint8, copy=False)
+        scores = np.asarray(score_patches(batch), dtype=np.float32).reshape(-1)
+        if scores.shape[0] != len(gy):
+            raise ValueError(f'score_patches returned {scores.shape[0]} scores for {len(gy)} patches')
+        info['scores'] = scores
+        # Loop over scored cells only (a few hundred at most, 1634 cells total for 640x720):
+        # each step is one in-place np.maximum on a 32x32 slice, well under a millisecond
+        # overall, and much easier to explain than a stride-specific vectorised trick.
+        # np.maximum.at is not needed because one slice never repeats an index.
+        for y0, x0, s in zip(gy * stride, gx * stride, scores):
+            view = score_map[y0:y0 + size, x0:x0 + size]
+            np.maximum(view, s, out=view)
+    return score_map, info
+
+
 def patch_filter(top_img, top_mask, score_patches, cfg):
-    """Keep candidate pixels that a patch scorer (e.g. the lane CNN) accepts. TOP frame.
+    """HARD mode: keep candidate pixels that a patch scorer (e.g. the lane CNN) accepts. TOP frame.
 
     Inputs: top_img BGR uint8 (h, w, 3), top_mask uint8 0/255 (h, w), score_patches any
     callable (N, 32, 32, 3) uint8 -> (N,) probabilities, full config (lane.patch: size,
@@ -177,9 +227,7 @@ def patch_filter(top_img, top_mask, score_patches, cfg):
     Output: (filtered top mask uint8 0/255, info dict).
 
     Rules:
-    - Cells of size x size with the given stride come from sliding_window_view (views,
-      no copies). Only cells with >= min_candidates candidate pixels are scored, all in
-      ONE batched call (one forward pass per image instead of hundreds).
+    - Score map from patch_scores (max over the scored cells covering a pixel).
     - A candidate pixel covered by at least one scored cell survives iff the max score
       over the scored cells covering it is > threshold.
     - A candidate pixel covered by NO scored cell (sparse area, or image border not
@@ -192,44 +240,12 @@ def patch_filter(top_img, top_mask, score_patches, cfg):
       or RANSAC. Set keep_unscored false to study the dropping variant.
     """
     pc = cfg['lane']['patch']
-    size, stride = int(pc['size']), int(pc['stride'])
-    k_min, thr = int(pc['min_candidates']), float(pc['threshold'])
+    thr = float(pc['threshold'])
     keep_unscored = bool(pc.get('keep_unscored', True))
-
     binary = top_mask > 0
-    h, w = binary.shape
-    info = {'cells_total': 0, 'cells_scored': 0, 'cells_accepted': 0,
-            'pixels_before': int(binary.sum()), 'pixels_after': 0, 'pixels_unscored': 0}
-    if h < size or w < size:
-        out = top_mask.copy() if keep_unscored else np.zeros_like(top_mask)
-        info.update(pixels_after=int((out > 0).sum()), pixels_unscored=info['pixels_before'])
-        info['n_cells_scored'], info['n_removed_pixels'] = 0, info['pixels_before'] - info['pixels_after']
-        return out, info
-
-    # (gy, gx, size, size) grid of mask cells; counting via a view is cheap.
-    mcells = sliding_window_view(binary, (size, size))[::stride, ::stride]
-    counts = mcells.sum(axis=(2, 3))
-    gy, gx = np.nonzero(counts >= k_min)
-    info['cells_total'] = int(counts.size)
-    info['cells_scored'] = int(len(gy))
-
-    # Per-pixel max score over scored cells; -inf = not covered by any scored cell.
-    score_map = np.full((h, w), -np.inf, np.float32)
-    if len(gy):
-        # (gy, gx, 1, size, size, 3) -> pick scored cells -> contiguous (N, size, size, 3) batch
-        icells = sliding_window_view(top_img, (size, size, 3))[::stride, ::stride, 0]
-        batch = np.ascontiguousarray(icells[gy, gx]).astype(np.uint8, copy=False)
-        scores = np.asarray(score_patches(batch), dtype=np.float32).reshape(-1)
-        if scores.shape[0] != len(gy):
-            raise ValueError(f'score_patches returned {scores.shape[0]} scores for {len(gy)} patches')
-        info['cells_accepted'] = int((scores > thr).sum())
-        # Loop over scored cells only (a few hundred at most, 1634 cells total for 640x720):
-        # each step is one in-place np.maximum on a 32x32 slice, well under a millisecond
-        # overall, and much easier to explain than a stride-specific vectorised trick.
-        # np.maximum.at is not needed because one slice never repeats an index.
-        for y0, x0, s in zip(gy * stride, gx * stride, scores):
-            view = score_map[y0:y0 + size, x0:x0 + size]
-            np.maximum(view, s, out=view)
+    score_map, info = patch_scores(top_img, top_mask, score_patches, cfg)
+    scores = info.pop('scores')
+    info['cells_accepted'] = int((scores > thr).sum())
     covered = np.isfinite(score_map)
     keep = binary & ((score_map > thr) | (~covered if keep_unscored else False))
     out = np.where(keep, 255, 0).astype(np.uint8)
@@ -242,15 +258,54 @@ def patch_filter(top_img, top_mask, score_patches, cfg):
     return out, info
 
 
+def weights_from_scores(score_map, top_mask, cfg):
+    """Soft weights from a patch_scores map (see soft_weights). float32 (h, w), 0 off the candidates."""
+    sc = cfg['lane']['soft']
+    covered = np.isfinite(score_map)
+    p = np.clip(np.where(covered, score_map, 0.0), 0.0, 1.0)
+    w = np.where(covered, p ** float(sc['gamma']), float(sc['unscored_weight']))
+    return np.where(top_mask > 0, w, 0.0).astype(np.float32)
+
+
+def soft_weights(top_img, top_mask, score_patches, cfg):
+    """SOFT mode: per-pixel evidence weights in [0, 1] instead of a keep/drop decision. TOP frame.
+
+    Same score map as the hard mode (patch_scores). Weight of a candidate pixel:
+      covered by a scored cell: w = P(lane) ** gamma   (lane.soft.gamma; 2 sharpens: 0.9 -> 0.81, 0.5 -> 0.25)
+      covered by no scored cell: w = lane.soft.unscored_weight (no CNN opinion; 0.5 = the
+        uninformative midpoint, so sparse leftovers count half instead of being dropped or trusted)
+    Non-candidate pixels have weight 0. fit() uses the weights for the column histogram and for
+    RANSAC; pixels with w < lane.soft.min_weight are left out of RANSAC (see fit).
+    Output: (weights float32 (h, w), info dict with cells_*, pixels_*, weight_mass).
+    """
+    score_map, info = patch_scores(top_img, top_mask, score_patches, cfg)
+    info.pop('scores')
+    w = weights_from_scores(score_map, top_mask, cfg)
+    binary, covered, sc = top_mask > 0, np.isfinite(score_map), cfg['lane']['soft']
+    info['pixels_unscored'] = int((binary & ~covered).sum())
+    info['pixels_below_min_weight'] = int((binary & (w < float(sc['min_weight']))).sum())
+    info['weight_mass'] = float(w.sum())
+    info['n_cells_scored'] = info['cells_scored']
+    info['score_map'] = score_map
+    return w, info
+
+
 # ---------------------------------------------------------------- fitting (TOP frame)
 
-def ransac_line(ys, xs, residual_threshold, max_trials, seed=0):
+def ransac_line(ys, xs, residual_threshold, max_trials, seed=0, sample_weight=None):
     """Robust fit of x = a * y + b. TOP frame.
 
-    Inputs: ys, xs 1-D arrays of point coordinates. Output: ((a, b), inlier bool mask)
-    or (None, None) when RANSAC finds no consensus (sklearn raises ValueError then; we
-    turn that into a value). y is the feature and x the target because lanes are
-    near-vertical in the top view.
+    Inputs: ys, xs 1-D arrays of point coordinates, optional per-point sample_weight.
+    Output: ((a, b), inlier bool mask) or (None, None) when RANSAC finds no consensus (sklearn
+    raises ValueError then; we turn that into a value). y is the feature and x the target
+    because lanes are near-vertical in the top view.
+
+    What sample_weight does in sklearn 1.9 RANSACRegressor.fit (read from its source): it is
+    forwarded to LinearRegression.fit both for each 2-point minimal-subset fit (where it has no
+    effect: two points define the line exactly) and for the FINAL least-squares fit on the
+    inliers (a weighted fit: low-weight inliers pull the line less). It is NOT used for the
+    consensus: inliers are counted (unweighted) and ties are broken by the unweighted R^2. fit()
+    makes the consensus decision weight-aware itself (min_weight drop, weighted min_inliers).
     """
     ys = np.asarray(ys, np.float64).reshape(-1, 1)
     xs = np.asarray(xs, np.float64)
@@ -259,37 +314,64 @@ def ransac_line(ys, xs, residual_threshold, max_trials, seed=0):
     model = RANSACRegressor(LinearRegression(), residual_threshold=residual_threshold,
                             max_trials=max_trials, random_state=seed)
     try:
-        model.fit(ys, xs)
+        model.fit(ys, xs, sample_weight=None if sample_weight is None else np.asarray(sample_weight, np.float64))
     except ValueError:
         return None, None
     est = model.estimator_
     return (float(est.coef_[0]), float(est.intercept_)), model.inlier_mask_
 
 
-def fit(top_mask, cfg):
-    """Fit the ego left and right lane lines in the TOP frame.
+def ransac_quadratic(ys, xs, residual_threshold, max_trials, seed=0, sample_weight=None, max_abs_a=None):
+    """Robust fit of x = a * y**2 + b * y + c. TOP frame.
 
-    Steps: column histogram of the bottom hist_frac of the mask (near the car the lanes
-    are most reliable and close to straight) -> find_peaks with a minimum lane spacing
-    -> drop peaks wider than max_peak_width (cracks, shadow edges)
-    -> per side, the peak nearest the EXPECTED ego-boundary column (lane.fit.expected_x, a prior
-    from the camera calibration: where the median train-set ego lane lands in the top view), or,
-    if expected_x is null, the peak nearest the centre column (the camera / car position)
-    -> points within +-window of each peak, over the FULL top-view height so the far
-    field constrains the slope -> RANSAC on x = a * y + b -> one refit on all points
-    within +-window of that first line (a slanted lane leaves a fixed vertical window).
-    Using peaks instead of a fixed centre split still works when the car is off-centre.
-
-    Output: (lanes {'left': (a, b) | None, 'right': ...}, status, info).
-    status is 'ok' only if both sides fitted, otherwise 'insufficient_evidence'.
-    A side fails on: no peak, inliers < min_inliers, or inlier ratio < min_ratio.
+    Same contract as ransac_line: ((a, b, c), inlier mask) or (None, None). Coefficients are
+    highest power first (np.polyval order), so a lane tuple of length 2 is a line, length 3 a parabola.
+    Features [y, y**2] come from PolynomialFeatures; the base estimator is a plain LinearRegression
+    with min_samples 3 (three points define a parabola). Why not a Pipeline as base estimator:
+    sklearn's RANSAC forwards sample_weight as a plain keyword, which a Pipeline rejects.
+    max_abs_a: hypotheses with |a| above it are rejected INSIDE the consensus loop (is_model_valid),
+    so a wildly bent parabola through three noise points can never win the vote.
     """
+    ys = np.asarray(ys, np.float64).reshape(-1, 1)
+    xs = np.asarray(xs, np.float64)
+    if len(xs) < 3:
+        return None, None
+    X = PolynomialFeatures(degree=2, include_bias=False).fit_transform(ys)   # columns y, y**2
+    valid = None if max_abs_a is None else (lambda est, X_, y_: abs(est.coef_[1]) <= float(max_abs_a))
+    model = RANSACRegressor(LinearRegression(), min_samples=3, residual_threshold=residual_threshold,
+                            max_trials=max_trials, random_state=seed, is_model_valid=valid)
+    try:
+        model.fit(X, xs, sample_weight=None if sample_weight is None else np.asarray(sample_weight, np.float64))
+    except ValueError:
+        return None, None
+    est = model.estimator_
+    return (float(est.coef_[1]), float(est.coef_[0]), float(est.intercept_)), model.inlier_mask_
+
+
+def lane_x(lane, ys):
+    """x of a TOP-frame lane at TOP rows ys. A line (a, b) is evaluated as a * y + b exactly as before
+    (bit-identical to the old code); longer tuples are polynomials, highest power first."""
+    ys = np.asarray(ys, np.float64)
+    if len(lane) == 2:
+        return lane[0] * ys + lane[1]
+    return np.polyval(np.asarray(lane, np.float64), ys)
+
+
+def lane_model_name(lane) -> str | None:
+    """'line' for (a, b), 'quadratic' for (a, b, c), None for a missing lane."""
+    return None if lane is None else {2: 'line', 3: 'quadratic'}.get(len(lane), f'poly{len(lane) - 1}')
+
+
+def fit_context(top_mask, cfg, weights=None):
+    """Per-image fitting state shared by every side, prior and model: peaks of the column histogram
+    and the candidate points. TOP frame. Split out of fit() so a sequence (or several arms) can try
+    different priors on one image without recomputing the histogram. See fit() for the rules."""
     fc = cfg['lane']['fit']
-    seed = int(cfg.get('seed', 0))
     h, w = top_mask.shape[:2]
     binary = top_mask > 0
     y_start = int(round(h * (1.0 - float(fc['hist_frac']))))
-    hist = binary[y_start:].sum(axis=0).astype(np.float64)
+    evidence = binary if weights is None else np.where(binary, weights, 0.0)
+    hist = evidence[y_start:].sum(axis=0).astype(np.float64)
     # Shape test, independent of other lanes: painted marks stack in a few columns of the
     # top view (narrow peak), a crack, shadow border or tar seam is spread across many
     # columns (wide peak). So peaks wider than max_peak_width at half prominence are
@@ -300,54 +382,157 @@ def fit(top_mask, cfg):
     m = fc['peak_min_height']
     peaks, _ = find_peaks(hist, distance=max(1, int(fc['peak_distance'])), height=m, prominence=m,
                           width=(None, fc['max_peak_width']), rel_height=0.5)
-    center = w / 2.0
-    ys_all, xs_all = np.nonzero(binary)
-
-    lanes, info = {}, {'peaks': peaks.tolist(), 'center': center}
-    left_peaks, right_peaks = peaks[peaks < center], peaks[peaks >= center]
-    exp = fc.get('expected_x')
-    if exp:
-        # Why a prior instead of "nearest to centre": on real TuSimple frames a pavement seam or
-        # crack between the car and the true boundary often makes a narrow peak too, and the
-        # nearest-to-centre rule then locks onto it (a ~half-lane error). The calibrated
-        # camera tells us where the ego boundaries usually are, so pick the peak closest to that.
-        pick = lambda ps, e: int(ps[np.argmin(np.abs(ps - e))]) if len(ps) else None
-        chosen = {'left': pick(left_peaks, float(exp[0])), 'right': pick(right_peaks, float(exp[1]))}
+    if weights is None:
+        ys_all, xs_all = np.nonzero(binary)
+        ws_all = None
     else:
-        chosen = {'left': int(left_peaks.max()) if len(left_peaks) else None,
-                  'right': int(right_peaks.min()) if len(right_peaks) else None}
-    for side in SIDES:
-        p = chosen[side]
-        si = {'peak': p, 'n_points': 0, 'n_inliers': 0, 'ratio': 0.0, 'reason': None}
-        lanes[side] = None
-        if p is None:
-            si['reason'] = 'no_peak'
+        min_w = float(cfg['lane']['soft']['min_weight'])
+        ys_all, xs_all = np.nonzero(binary & (weights >= min_w) & (weights > 0))
+        ws_all = weights[ys_all, xs_all].astype(np.float64)
+    return {'peaks': peaks, 'center': w / 2.0, 'h': h, 'w': w, 'ys': ys_all, 'xs': xs_all, 'ws': ws_all}
+
+
+def pick_peaks(ctx, cfg, expected_x=None):
+    """Chosen peak column per side: {'left': int | None, 'right': ...}.
+
+    Peaks left of the centre column are left candidates, the others right candidates. Per side the
+    peak nearest expected_x[side] is taken; expected_x defaults to the calibrated prior
+    lane.fit.expected_x, and when that is null the peak nearest the centre is taken.
+    Why a prior instead of "nearest to centre": on real TuSimple frames a pavement seam or crack
+    between the car and the true boundary often makes a narrow peak too, and the nearest-to-centre
+    rule then locks onto it (a ~half-lane error). The calibrated camera tells us where the ego
+    boundaries usually are, so pick the peak closest to that. In a sequence the prior is the
+    previous frame's boundary instead (sequence_step).
+    """
+    peaks, center = ctx['peaks'], ctx['center']
+    left_peaks, right_peaks = peaks[peaks < center], peaks[peaks >= center]
+    exp = expected_x if expected_x is not None else cfg['lane']['fit'].get('expected_x')
+    if exp:
+        pick = lambda ps, e: int(ps[np.argmin(np.abs(ps - e))]) if len(ps) else None
+        return {'left': pick(left_peaks, float(exp[0])), 'right': pick(right_peaks, float(exp[1]))}
+    return {'left': int(left_peaks.max()) if len(left_peaks) else None,
+            'right': int(right_peaks.min()) if len(right_peaks) else None}
+
+
+def _robust_fit(ctx, p, cfg, model):
+    """RANSAC on points within +-window of peak column p, then one refit on points within +-window of
+    that first curve (a slanted or bent lane leaves a fixed vertical window). Returns
+    (coeffs | None, inlier mask | None, sel bool mask over the context points)."""
+    fc = cfg['lane']['fit']
+    seed = int(cfg.get('seed', 0))
+    ys_all, xs_all, ws_all = ctx['ys'], ctx['xs'], ctx['ws']
+    sw = lambda sel: None if ws_all is None else ws_all[sel]
+    if model == 'quadratic':
+        cap = fc.get('quad_max_abs_a')
+        rfit = lambda y, x, w: ransac_quadratic(y, x, fc['residual_threshold'], int(fc['max_trials']), seed, w, cap)
+    else:
+        rfit = lambda y, x, w: ransac_line(y, x, fc['residual_threshold'], int(fc['max_trials']), seed, w)
+    sel = np.abs(xs_all - p) <= fc['window']
+    lane, inl = rfit(ys_all[sel], xs_all[sel], sw(sel))
+    if lane is not None:
+        sel2 = np.abs(xs_all - lane_x(lane, ys_all)) <= fc['window']
+        lane2, inl2 = rfit(ys_all[sel2], xs_all[sel2], sw(sel2))
+        if lane2 is not None:
+            lane, inl, sel = lane2, inl2, sel2
+    return lane, inl, sel
+
+
+def fit_side(ctx, p, cfg):
+    """Fit one ego boundary from chosen peak p (None = no peak). TOP frame.
+
+    Output: (lane coeff tuple | None, side info dict). Model per lane.fit.model (default 'line'):
+    - line: x = a * y + b, exactly the original fit.
+    - quadratic: x = a * y**2 + b * y + c with two guards against wild curvature, falling back to the
+      line fit when either trips (a straight line is the safe degenerate model; rejecting the side
+      instead would turn a usable boundary into a failure):
+        |a| <= lane.fit.quad_max_abs_a (also enforced inside RANSAC). A parabola bends by
+          |a| * h**2 / 4 px from its chord over the full height h, so on the 720-row top view
+          1.5e-4 is about 20 px, 3e-4 about 39 px;
+        inlier rows must span >= lane.fit.quad_min_span of the top-view height. Why: inliers only
+          in the near field fix the curvature badly, and the far field is then pure extrapolation.
+    Then min_inliers / min_ratio as before (on weight sums in soft mode).
+    """
+    fc = cfg['lane']['fit']
+    model = fc.get('model', 'line')
+    si = {'peak': p, 'n_points': 0, 'n_inliers': 0, 'ratio': 0.0, 'reason': None, 'model': None}
+    if p is None:
+        si['reason'] = 'no_peak'
+        return None, si
+    ws_all = ctx['ws']
+
+    def mass(sel, inl=None):          # point count, or weight sum in soft mode
+        if ws_all is None:
+            return int(sel.sum()) if inl is None else int(inl.sum())
+        return float(ws_all[sel].sum()) if inl is None else float(ws_all[sel][inl].sum())
+
+    lane, inl, sel = None, None, None
+    if model == 'quadratic':
+        lane, inl, sel = _robust_fit(ctx, p, cfg, 'quadratic')
+        if lane is None:
+            si['quad_fallback'] = 'ransac_failed'
+        elif abs(lane[0]) > float(fc['quad_max_abs_a']):
+            si['quad_fallback'] = 'curvature_cap'      # the final least-squares refit can exceed the cap
+            lane = None
         else:
-            sel = np.abs(xs_all - p) <= fc['window']
-            si['n_points'] = int(sel.sum())
-            line, inl = ransac_line(ys_all[sel], xs_all[sel], fc['residual_threshold'],
-                                    int(fc['max_trials']), seed)
-            if line is not None:
-                # Refit once on points near the fitted line instead of near the peak column,
-                # so a slanted lane is not clipped where it leaves the vertical window.
-                sel2 = np.abs(xs_all - (line[0] * ys_all + line[1])) <= fc['window']
-                line2, inl2 = ransac_line(ys_all[sel2], xs_all[sel2], fc['residual_threshold'],
-                                          int(fc['max_trials']), seed)
-                if line2 is not None:
-                    line, inl, sel = line2, inl2, sel2
-                    si['n_points'] = int(sel.sum())
-            if line is None:
-                si['reason'] = 'ransac_failed'
-            else:
-                si['n_inliers'] = int(inl.sum())
-                si['ratio'] = si['n_inliers'] / max(si['n_points'], 1)
-                if si['n_inliers'] < fc['min_inliers']:
-                    si['reason'] = 'few_inliers'
-                elif si['ratio'] < fc['min_ratio']:
-                    si['reason'] = 'low_ratio'
-                else:
-                    lanes[side] = line
-        info[side] = si
+            iy = ctx['ys'][sel][inl]
+            span = (iy.max() - iy.min()) / max(ctx['h'] - 1, 1) if len(iy) else 0.0
+            if span < float(fc['quad_min_span']):
+                si['quad_fallback'] = 'short_support'
+                lane = None
+    elif model != 'line':
+        raise ValueError(f"cfg lane.fit.model must be 'line' or 'quadratic', got {model!r}")
+    if lane is None:
+        lane, inl, sel = _robust_fit(ctx, p, cfg, 'line')
+    if lane is None:
+        si['n_points'] = mass(sel)
+        si['reason'] = 'ransac_failed'
+        return None, si
+    si['model'] = lane_model_name(lane)
+    si['n_points'] = mass(sel)
+    si['n_inliers'] = mass(sel, inl)   # weight sum in soft mode
+    si['ratio'] = si['n_inliers'] / max(si['n_points'], 1)
+    if si['n_inliers'] < fc['min_inliers']:
+        si['reason'] = 'few_inliers'
+    elif si['ratio'] < fc['min_ratio']:
+        si['reason'] = 'low_ratio'
+    else:
+        return lane, si
+    return None, si
+
+
+def fit(top_mask, cfg, weights=None, expected_x=None):
+    """Fit the ego left and right lane boundaries in the TOP frame.
+
+    Steps (fit_context, pick_peaks, fit_side): column histogram of the bottom hist_frac of the mask
+    (near the car the lanes are most reliable and close to straight) -> find_peaks with a minimum
+    lane spacing -> drop peaks wider than max_peak_width (cracks, shadow edges)
+    -> per side, the peak nearest the EXPECTED ego-boundary column (expected_x argument, else the
+    calibrated prior lane.fit.expected_x: where the median train-set ego lane lands in the top view;
+    if that is null, the peak nearest the centre column)
+    -> points within +-window of each peak, over the FULL top-view height so the far
+    field constrains the slope -> RANSAC (line, or quadratic per lane.fit.model) -> one refit on all
+    points within +-window of that first curve (a slanted lane leaves a fixed vertical window).
+    Using peaks instead of a fixed centre split still works when the car is off-centre.
+
+    Output: (lanes {'left': coeffs | None, 'right': ...}, status, info). coeffs is (a, b) for a line
+    x = a*y + b, (a, b, c) for x = a*y**2 + b*y + c (highest power first).
+    status is 'ok' only if both sides fitted, otherwise 'insufficient_evidence'.
+    A side fails on: no peak, inliers < min_inliers, or inlier ratio < min_ratio.
+
+    weights (soft CNN mode, from soft_weights): float (h, w) evidence per candidate pixel. Then
+    (a) the column histogram sums weights instead of counting pixels, so peak_min_height is in
+        "pixel-equivalents" of evidence;
+    (b) RANSAC sees only candidates with w >= lane.soft.min_weight (the consensus count inside
+        sklearn is unweighted, so near-zero-evidence pixels must not vote at all), the final
+        least-squares fit is weighted (sample_weight), and min_inliers / min_ratio are checked on
+        the SUM of inlier weights (and weighted point mass), not on counts.
+    With all weights 1 every step reduces to the unweighted one (tested).
+    """
+    ctx = fit_context(top_mask, cfg, weights)
+    chosen = pick_peaks(ctx, cfg, expected_x)
+    lanes, info = {}, {'peaks': ctx['peaks'].tolist(), 'center': ctx['center']}
+    for side in SIDES:
+        lanes[side], info[side] = fit_side(ctx, chosen[side], cfg)
     status = 'ok' if all(lanes[s] is not None for s in SIDES) else 'insufficient_evidence'
     return lanes, status, info
 
@@ -355,23 +540,22 @@ def fit(top_mask, cfg):
 # ---------------------------------------------------------------- back to IMAGE frame
 
 def _line_to_image(lane, H_inv, topview_wh, n):
-    """Sample a TOP-frame line at n rows spanning y in [0, h] and map to IMAGE frame. (n, 2)."""
+    """Sample a TOP-frame lane (line or polynomial) at n rows spanning y in [0, h] and map to IMAGE frame. (n, 2)."""
     h = float(topview_wh[1])
-    a, b = lane
     ty = np.linspace(0.0, h, n)
-    pts = np.stack([a * ty + b, ty], axis=1).reshape(-1, 1, 2)
+    pts = np.stack([lane_x(lane, ty), ty], axis=1).reshape(-1, 1, 2)
     return cv2.perspectiveTransform(pts.astype(np.float64), np.asarray(H_inv, np.float64)).reshape(-1, 2)
 
 
 def to_image(lanes, H_inv, topview_wh, eval_rows, n=200):
     """x of each lane at eval_rows in the original IMAGE frame.
 
-    Inputs: lanes {'left': (a, b) | None, ...} in TOP frame, H_inv (TOP -> IMAGE),
-    topview_wh, eval_rows (IMAGE y). Output: {'left': np.ndarray len(eval_rows), ...}
-    with np.nan for a missing lane or for rows outside the image span of the top view.
-    Why sample and interpolate: a TOP line is still a line in the IMAGE (homographies
-    keep lines), but sampling densely then np.interp keeps the code identical for any
-    future curve model.
+    Inputs: lanes {'left': coeffs | None, ...} in TOP frame (line (a, b) or quadratic (a, b, c)),
+    H_inv (TOP -> IMAGE), topview_wh, eval_rows (IMAGE y). Output: {'left': np.ndarray
+    len(eval_rows), ...} with np.nan for a missing lane or for rows outside the image span of the top view.
+    Why sample and interpolate: a TOP line is still a line in the IMAGE (homographies keep lines),
+    but a TOP parabola is not a parabola in the IMAGE; sampling densely then np.interp handles both
+    with the same code. Image y is monotonic in top-view y along a lane, so the interpolation is valid.
     """
     rows = np.asarray(eval_rows, np.float64)
     out = {}
@@ -393,7 +577,7 @@ def to_image(lanes, H_inv, topview_wh, eval_rows, n=200):
 
 
 def lane_polyline_image(lane, H_inv, topview_wh, n=50):
-    """(n, 2) float IMAGE-frame points of a TOP-frame lane, for cv2.polylines; None if lane is None."""
+    """(n, 2) float IMAGE-frame points of a TOP-frame lane (line or quadratic), for cv2.polylines; None if lane is None."""
     if lane is None:
         return None
     return _line_to_image(lane, H_inv, topview_wh, n)
@@ -401,18 +585,14 @@ def lane_polyline_image(lane, H_inv, topview_wh, n=50):
 
 # ---------------------------------------------------------------- convenience
 
-def run_lanes(img, cam, cfg, score_patches=None):
-    """Full lane stage for one BGR image, each step timed with time.perf_counter.
+def lane_evidence(img, cam, cfg, score_patches=None):
+    """Everything before the fit, for one BGR image: candidates -> to_topview -> CNN step.
 
-    candidates -> to_topview -> (patch_filter if cfg lane.patch_filter) -> fit -> to_image.
-    Output dict: mask (IMAGE), top_img, top_mask, top_mask_filtered (TOP), lanes (TOP),
-    status, x_at_rows (IMAGE x at cfg eval_rows), info {'patch': ..., 'fit': ...},
-    timings_ms {stage: ms}, H_road, H_inv.
-    If lane.patch_filter is true but no scorer is given we raise: silently running the
-    classical arm inside the CNN experiment would corrupt E1 without anyone noticing.
+    Output dict: mask (IMAGE), top_img, top_mask, top_mask_filtered (TOP), top_weights (soft mode,
+    else None), fit_mask (the mask fit() must see: top_mask in soft mode, else top_mask_filtered),
+    info {'patch': ...}, timings_ms, H_road, H_inv. Shared by run_lanes and the clip loops (sequence_step).
     """
     t = {}
-    t0 = time.perf_counter()
     H_road, H_inv = road_homography(cam)
     wh = cam['topview_wh']
 
@@ -425,23 +605,211 @@ def run_lanes(img, cam, cfg, score_patches=None):
     t['topview'] = (time.perf_counter() - s) * 1000
 
     info = {'patch': None}
-    top_filtered = top_mask
+    top_filtered, weights = top_mask, None
     if cfg['lane'].get('patch_filter', False):
         if score_patches is None:
             raise ValueError('cfg lane.patch_filter is true but score_patches is None')
+        mode = cfg['lane'].get('patch_filter_mode', 'hard')
         s = time.perf_counter()
-        top_filtered, info['patch'] = patch_filter(top_img, top_mask, score_patches, cfg)
+        if mode == 'hard':
+            top_filtered, info['patch'] = patch_filter(top_img, top_mask, score_patches, cfg)
+        elif mode == 'soft':
+            weights, info['patch'] = soft_weights(top_img, top_mask, score_patches, cfg)
+            kept = (top_mask > 0) & (weights >= float(cfg['lane']['soft']['min_weight'])) & (weights > 0)
+            top_filtered = np.where(kept, 255, 0).astype(np.uint8)
+        else:
+            raise ValueError(f"cfg lane.patch_filter_mode must be 'hard' or 'soft', got {mode!r}")
         t['patch_filter'] = (time.perf_counter() - s) * 1000
+    return {'mask': mask, 'top_img': top_img, 'top_mask': top_mask, 'top_mask_filtered': top_filtered,
+            'top_weights': weights, 'fit_mask': top_mask if weights is not None else top_filtered,
+            'info': info, 'timings_ms': t, 'H_road': H_road, 'H_inv': H_inv}
+
+
+def run_lanes(img, cam, cfg, score_patches=None):
+    """Full lane stage for one BGR image, each step timed with time.perf_counter.
+
+    candidates -> to_topview -> (CNN step if cfg lane.patch_filter) -> fit -> to_image.
+    CNN step per lane.patch_filter_mode: 'hard' (default) = patch_filter, the fit sees the kept
+    pixels; 'soft' = soft_weights, the fit sees all candidates with their weights
+    (top_mask_filtered then shows the pixels with w >= lane.soft.min_weight, the RANSAC input).
+    Output dict: mask (IMAGE), top_img, top_mask, top_mask_filtered (TOP), top_weights (TOP float
+    weights in soft mode, else None), lanes (TOP coeff tuples, see fit),
+    status, x_at_rows (IMAGE x at cfg eval_rows), info {'patch': ..., 'fit': ...},
+    timings_ms {stage: ms}, H_road, H_inv.
+    If lane.patch_filter is true but no scorer is given we raise: silently running the
+    classical arm inside the CNN experiment would corrupt E1 without anyone noticing.
+    """
+    t0 = time.perf_counter()
+    ev = lane_evidence(img, cam, cfg, score_patches)
+    t, info, wh = ev['timings_ms'], ev['info'], cam['topview_wh']
 
     s = time.perf_counter()
-    lanes, status, info['fit'] = fit(top_filtered, cfg)
+    lanes, status, info['fit'] = fit(ev['fit_mask'], cfg, weights=ev['top_weights'])
     t['fit'] = (time.perf_counter() - s) * 1000
 
     s = time.perf_counter()
-    x_at_rows = to_image(lanes, H_inv, wh, cfg['eval_rows'])
+    x_at_rows = to_image(lanes, ev['H_inv'], wh, cfg['eval_rows'])
     t['to_image'] = (time.perf_counter() - s) * 1000
     t['total'] = (time.perf_counter() - t0) * 1000
 
-    return {'mask': mask, 'top_img': top_img, 'top_mask': top_mask, 'top_mask_filtered': top_filtered,
-            'lanes': lanes, 'status': status, 'x_at_rows': x_at_rows, 'info': info,
-            'timings_ms': t, 'H_road': H_road, 'H_inv': H_inv}
+    return {'mask': ev['mask'], 'top_img': ev['top_img'], 'top_mask': ev['top_mask'],
+            'top_mask_filtered': ev['top_mask_filtered'], 'top_weights': ev['top_weights'], 'lanes': lanes,
+            'status': status, 'x_at_rows': x_at_rows, 'info': info, 'timings_ms': t,
+            'H_road': ev['H_road'], 'H_inv': ev['H_inv']}
+
+
+# ---------------------------------------------------------------- temporal smoothing over a clip (TOP frame)
+#
+# TuSimple clips are 20 frames at 20 fps (1 s); only frame 20 is labeled. The clip loops (main.clip_pass,
+# ldw.clip_offsets, video.run_video) call sequence_step on frames 1..20 in order and report the frame-20
+# result, so the evaluation is unchanged.
+#
+# Filter: one constant-position Kalman filter per side. Why Kalman and not plain exponential smoothing:
+# with equal noise on every state component it IS exponential smoothing with a gain K that starts at
+# 1/2 and settles at a steady value set by q / r, but it also says what to do on a frame without a
+# measurement (predict only: keep the state, grow the uncertainty P, so the next good frame counts more).
+# State per side: the lane's x at TRACK_ROWS (top, middle, bottom row of the top view). This is the same
+# lane as its coefficients (a line or parabola through those points, an invertible linear map), but in
+# pixels, so q, r and the gate are pixel numbers anyone can read, and line and quadratic lanes share it.
+# With identical noise on all three components P stays a scalar times the identity, so the filter is
+# the scalar recursion below (no matrices needed):
+#   predict: P <- P + q                    (constant position: the lane is expected where it was)
+#   update:  K = P / (P + r); x <- x + K (z - x); P <- (1 - K) P
+# Gate: a measurement whose bottom x is more than gate_px from the prediction is rejected (predict only),
+# so one bad frame that picks the neighbouring boundary (a lane width, ~356 px, away) cannot move the track.
+# Lane change: the history-free fit (calibrated prior, as single-frame E1) is computed too. If on
+# reacq_k consecutive frames BOTH of its sides sit about one lane width (within reacq_tol of the calibrated
+# lane width) from the prediction, in the same direction, the car has changed lanes: the track is reset to it.
+# A side rejected or missing on more than max_miss consecutive frames is dropped and re-initialized
+# from the calibrated prior (recovers from a wrong start).
+
+def track_rows(h):
+    """Top-view rows where the tracked state is stored: top, middle, bottom."""
+    return np.array([0.0, (h - 1) / 2.0, h - 1.0])
+
+
+def track_new():
+    """Empty track (no state on either side yet)."""
+    return {'left': None, 'right': None, 'reacq': 0,
+            'n_rejected': 0, 'n_missing': 0, 'n_reacquired': 0, 'n_dropped': 0}
+
+
+def track_prior(track, cfg, center):
+    """Peak-picking prior [left, right] for this frame: the predicted bottom x of each tracked side,
+    else the calibrated lane.fit.expected_x (else the centre column: the nearest-to-centre rule)."""
+    exp = cfg['lane']['fit'].get('expected_x') or [center, center]
+    return [float(track[s]['x'][-1]) if track[s] is not None else float(exp[i]) for i, s in enumerate(SIDES)]
+
+
+def track_lanes(track, cfg, h):
+    """Current lanes as coefficient tuples (degree from lane.fit.model) from the tracked row positions."""
+    deg = 2 if cfg['lane']['fit'].get('model', 'line') == 'quadratic' else 1
+    ys = track_rows(h)
+    return {s: (None if track[s] is None else tuple(float(v) for v in np.polyfit(ys, track[s]['x'], deg)))
+            for s in SIDES}
+
+
+def _lane_width(cfg, w):
+    exp = cfg['lane']['fit'].get('expected_x')
+    return float(exp[1] - exp[0]) if exp else 0.55 * float(w)
+
+
+def track_step(track, meas, cal, cfg, h, w):
+    """One frame of the per-side Kalman filter. Inputs: track (track_new), meas {'left': coeffs | None, ..}
+    fitted with the tracked prior, cal {side: coeffs | None} fitted with the calibrated prior, TOP height
+    and width. Returns (new track, info {side: 'init' | 'update' | 'rejected' | 'missing' | 'dropped' |
+    'reacquired' | 'none'}). See the block comment above for the rules."""
+    tc = cfg['lane']['temporal']
+    q, r, gate = float(tc['q']), float(tc['r']), float(tc['gate_px'])
+    ys = track_rows(h)
+    tr = {k: (dict(v) if isinstance(v, dict) else v) for k, v in track.items()}
+    info = {}
+    for s in SIDES:                                  # predict
+        if tr[s] is not None:
+            tr[s]['P'] = tr[s]['P'] + q
+
+    # Lane change: both calibrated sides about one lane width away from the prediction, same direction.
+    lw, tol = _lane_width(cfg, w), float(tc['reacq_tol'])
+    shifts = [None if (tr[s] is None or cal.get(s) is None) else float(lane_x(cal[s], ys[-1:])[0] - tr[s]['x'][-1])
+              for s in SIDES]
+    jump = (all(d is not None for d in shifts) and np.sign(shifts[0]) == np.sign(shifts[1])
+            and all(abs(abs(d) - lw) <= tol * lw for d in shifts))
+    tr['reacq'] = tr['reacq'] + 1 if jump else 0
+    if tr['reacq'] >= int(tc['reacq_k']):
+        for s in SIDES:
+            tr[s] = {'x': lane_x(cal[s], ys), 'P': r, 'miss': 0}
+            info[s] = 'reacquired'
+        tr['reacq'] = 0
+        tr['n_reacquired'] += 1
+        return tr, info
+
+    for s in SIDES:                                  # update
+        z = meas.get(s)
+        st = tr[s]
+        if z is None:
+            info[s] = 'missing' if st is not None else 'none'
+            if st is not None:
+                tr['n_missing'] += 1
+        elif st is None:
+            tr[s] = {'x': lane_x(z, ys), 'P': r, 'miss': 0}
+            info[s] = 'init'
+            continue
+        else:
+            zx = lane_x(z, ys)
+            if abs(zx[-1] - st['x'][-1]) > gate:
+                info[s] = 'rejected'
+                tr['n_rejected'] += 1
+            else:
+                k = st['P'] / (st['P'] + r)
+                tr[s] = {'x': st['x'] + k * (zx - st['x']), 'P': (1.0 - k) * st['P'], 'miss': 0}
+                info[s] = 'update'
+                continue
+        if tr[s] is not None:                         # missing or rejected: prediction only
+            tr[s]['miss'] += 1
+            if tr[s]['miss'] > int(tc['max_miss']):
+                tr[s] = None
+                info[s] = 'dropped'
+                tr['n_dropped'] += 1
+    return tr, info
+
+
+def fit_cached(ctx, p, cfg, cache):
+    """fit_side with a cache: ((lane, side info), compute ms). Key = peak + the model knobs, so arms
+    with different models or quadratic guards never share an entry; one cache per frame and mask."""
+    fc = cfg['lane']['fit']
+    key = (p, fc.get('model', 'line'), fc.get('quad_max_abs_a'), fc.get('quad_min_span'))
+    if key not in cache:
+        s = time.perf_counter()
+        res = fit_side(ctx, p, cfg)
+        cache[key] = (res, (time.perf_counter() - s) * 1000)
+    return cache[key]
+
+
+def fit_frame(ctx, cfg, expected_x=None, cache=None):
+    """fit() from a precomputed context, optionally cached: (lanes, info, ms of the side fits used).
+    With expected_x None and no cache it returns exactly what fit() returns."""
+    cache = {} if cache is None else cache
+    chosen = pick_peaks(ctx, cfg, expected_x)
+    lanes, info, ms = {}, {}, 0.0
+    for p in set(chosen.values()):
+        ms += fit_cached(ctx, p, cfg, cache)[1]
+    for s in SIDES:
+        (lanes[s], info[s]), _ = fit_cached(ctx, chosen[s], cfg, cache)
+    return lanes, info, ms
+
+
+def sequence_step(track, ctx, cfg, fit_cache=None):
+    """Fit one frame with the tracked prior (and the calibrated prior, for lane-change detection) and
+    advance the track. ctx from fit_context. fit_cache (optional dict, one per frame and evidence mask)
+    lets several arms reuse a side fit for the same peak; each entry keeps its compute time, so
+    info['fit_ms'] is what this arm would pay on its own. Returns (track, info)."""
+    cache = {} if fit_cache is None else fit_cache
+    chosen = pick_peaks(ctx, cfg, track_prior(track, cfg, ctx['center']))
+    chosen_cal = pick_peaks(ctx, cfg, None)
+    meas, cal, fit_info = {}, {}, {}
+    for s in SIDES:
+        (meas[s], fit_info[s]), _ = fit_cached(ctx, chosen[s], cfg, cache)
+        (cal[s], _), _ = fit_cached(ctx, chosen_cal[s], cfg, cache)
+    fit_ms = sum(fit_cached(ctx, p, cfg, cache)[1] for p in set(chosen.values()) | set(chosen_cal.values()))
+    track, step = track_step(track, meas, cal, cfg, ctx['h'], ctx['w'])
+    return track, {'meas': meas, 'cal': cal, 'step': step, 'fit_info': fit_info, 'fit_ms': fit_ms}

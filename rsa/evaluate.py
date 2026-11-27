@@ -471,27 +471,6 @@ def save_confusion(cm, classes, path: str, title: str | None = None) -> list[str
     return out_paths
 
 
-def binary_patch_metrics(y_true, scores, threshold: float = 0.5) -> dict:
-    """Lane-class precision, recall, F1 for the patch CNN at a threshold.
-
-    Inputs: y_true (N,) {0,1}, scores (N,) P(lane). Pred = score > threshold, the same
-    rule patch_filter uses, so the reported numbers describe the deployed decision.
-    Output: precision, recall, f1, tp/fp/fn/tn, n, threshold, average_precision
-    (threshold-free, nan if only one class present).
-    """
-    y_true = np.asarray(y_true).astype(int)
-    scores = np.asarray(scores, dtype=float)
-    y_pred = (scores > threshold).astype(int)
-    p, r, f, _ = skm.precision_recall_fscore_support(
-        y_true, y_pred, labels=[1], zero_division=0)
-    tn, fp, fn, tp = skm.confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    ap = (float(skm.average_precision_score(y_true, scores))
-          if len(np.unique(y_true)) == 2 else np.nan)
-    return {'precision': float(p[0]), 'recall': float(r[0]), 'f1': float(f[0]),
-            'tp': int(tp), 'fp': int(fp), 'fn': int(fn), 'tn': int(tn),
-            'n': int(len(y_true)), 'threshold': threshold, 'average_precision': ap}
-
-
 # --------------------------------------------------------------------------------------
 # Tables over tags and seeds
 # --------------------------------------------------------------------------------------
@@ -532,6 +511,46 @@ def per_tag_table(df: pd.DataFrame, tag_col: str, metric_cols: list[str],
     return pd.DataFrame(rows)
 
 
+def mcnemar_exact(correct_a, correct_b) -> dict:
+    """Exact McNemar test for two classifiers scored on the SAME items (paired).
+
+    Inputs: boolean arrays, True where model a (b) is correct on item i.
+    Only discordant items carry information: n01 = a wrong & b right, n10 = a right & b wrong.
+    Under H0 (equal error rates) n01 ~ Binomial(n01 + n10, 0.5); two-sided exact p-value via
+    scipy.stats.binomtest. Exact instead of the chi-square version because the sign set has
+    only 23 items, where the chi-square approximation is poor.
+    Returns n_items, n01, n10, p_value (1.0 when there are no discordant items), and acc_a, acc_b.
+    """
+    from scipy.stats import binomtest
+    a = np.asarray(correct_a, bool)
+    b = np.asarray(correct_b, bool)
+    if a.shape != b.shape:
+        raise ValueError('mcnemar_exact needs paired arrays of equal length')
+    n01 = int((~a & b).sum())
+    n10 = int((a & ~b).sum())
+    n = n01 + n10
+    p = 1.0 if n == 0 else float(binomtest(n01, n, 0.5, alternative='two-sided').pvalue)
+    return {'n_items': int(a.size), 'n01_a_wrong_b_right': n01, 'n10_a_right_b_wrong': n10,
+            'p_value': p, 'acc_a': float(a.mean()) if a.size else float('nan'),
+            'acc_b': float(b.mean()) if b.size else float('nan')}
+
+
+def paired_seed_test(values_a, values_b) -> dict:
+    """Compare two training arms run with the SAME seeds (paired by seed).
+
+    With 3 seeds a bootstrap CI is unreliable, so report the per-seed differences, their mean,
+    and a paired t-test (scipy.stats.ttest_rel). Say in the report that n=3 gives low power:
+    'not significant' here means 'not shown', not 'no effect'.
+    """
+    from scipy.stats import ttest_rel
+    a = np.asarray(values_a, float)
+    b = np.asarray(values_b, float)
+    d = b - a
+    t = ttest_rel(b, a) if len(d) >= 2 else None
+    return {'n_seeds': int(len(d)), 'diffs': d.tolist(), 'mean_diff': float(d.mean()) if len(d) else float('nan'),
+            'p_value_ttest_rel': float(t.pvalue) if t is not None else float('nan')}
+
+
 def seed_summary(values) -> dict:
     """Mean, sample std (ddof=1) and n over seeds; std is nan for a single seed."""
     v = np.asarray(values, dtype=float)
@@ -551,45 +570,6 @@ def _sign_success(df: pd.DataFrame, success_px: float | None) -> pd.Series:
     if success_px is not None:
         ok &= df['corner_err'].astype(float) <= success_px
     return ok
-
-
-def sign_summary(df: pd.DataFrame, success_px: float | None = None,
-                 by=('model', 'strength')) -> pd.DataFrame:
-    """Success rate and corner-error summary per model x strength from signs.run_e4.
-
-    Inputs: DataFrame with ref_id, strength, trial, model, status, n_matches, inliers,
-    corner_err (inf when no H), time_ms. success_px optionally requires a matched
-    trial to also be within that corner error (a "matched" with a 200 px error is not a
-    localization success).
-    Output columns: n_trials, n_matched, matched_rate, n_success, success_rate, n_err
-    (finite errors), err_median, err_mean, err_p90 (over finite errors only),
-    err_median_all (median with failures as inf: finite only if failures < 50%, an
-    honest single number), inliers_median, time_ms_median.
-    """
-    d = df.copy()
-    d['corner_err'] = d['corner_err'].astype(float)
-    d['_matched'] = d['status'] == 'matched'
-    d['_success'] = _sign_success(d, success_px)
-    rows = []
-    for key, g in d.groupby(list(by), sort=True):
-        e = g['corner_err'].to_numpy()
-        fin = e[np.isfinite(e)]
-        r = dict(zip(by, key if isinstance(key, tuple) else (key,)))
-        r.update({
-            'n_trials': len(g), 'n_matched': int(g['_matched'].sum()),
-            'matched_rate': float(g['_matched'].mean()),
-            'n_success': int(g['_success'].sum()),
-            'success_rate': float(g['_success'].mean()),
-            'n_err': int(fin.size),
-            'err_median': float(np.median(fin)) if fin.size else np.nan,
-            'err_mean': float(fin.mean()) if fin.size else np.nan,
-            'err_p90': float(np.percentile(fin, 90)) if fin.size else np.nan,
-            'err_median_all': float(np.median(np.where(np.isnan(e), np.inf, e))),
-            'inliers_median': float(g['inliers'].median()) if 'inliers' in g else np.nan,
-            'time_ms_median': float(g['time_ms'].median()) if 'time_ms' in g else np.nan,
-        })
-        rows.append(r)
-    return pd.DataFrame(rows)
 
 
 def sign_paired_comparison(df: pd.DataFrame, model_a: str = 'affine',
@@ -744,3 +724,17 @@ def dump_json(obj, path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, 'w') as f:
         json.dump(to_jsonable(obj), f, indent=2, allow_nan=False)
+
+
+def write_metrics(run_dir: str, metrics: dict, sections: list) -> None:
+    """Write runs/<name>/metrics.json (strict JSON) and metrics.md (one titled table or text per section).
+
+    sections: list of (title, DataFrame or str). Shared by every experiment runner (main.py, rsa.ldw)."""
+    os.makedirs(run_dir, exist_ok=True)
+    dump_json(metrics, os.path.join(run_dir, 'metrics.json'))
+    parts = [f"# {metrics.get('name', '')} metrics\n", f"hardware: {metrics.get('hardware', '')}\n"]
+    for title, body in sections:
+        text = write_markdown_table(body) if isinstance(body, pd.DataFrame) else str(body)
+        parts.append(f'## {title}\n\n{text}\n')
+    with open(os.path.join(run_dir, 'metrics.md'), 'w') as f:
+        f.write('\n'.join(parts))

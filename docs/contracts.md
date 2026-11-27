@@ -10,7 +10,7 @@ report instead of silently diverging.
 - Python 3.11, run everything with `.venv/bin/python` from the project root. Tests: `.venv/bin/python -m pytest tests -q`.
 - Images are OpenCV BGR `uint8` arrays, shape `(H, W, 3)`. Masks are `uint8` with values 0 or 255.
 - Points are `(x, y)` float arrays in pixels, origin top-left. Shape `(N, 2)`.
-- Lane line model in the top view: `x = a * y + b` (x as a function of y). A lane is `(a, b)` tuple of floats or `None`.
+- Lane model in the top view (x as a function of y), per `lane.fit.model`: `line` (default) `x = a * y + b`, or `quadratic` `x = a * y**2 + b * y + c`. A lane is a tuple of float coefficients, highest power first (np.polyval order): `(a, b)` for a line, `(a, b, c)` for a parabola, or `None`. Evaluate with `lanes.lane_x(lane, ys)`; never unpack as `a, b = lane`.
 - Homographies are 3x3 float64. Names state direction: `H_road` image -> top view, `H_inv` top view -> image, `H_ref_to_img` reference -> scene image.
 - Missing values are `np.nan`, never `-2` (convert TuSimple's -2 on read).
 - Failure is a value: functions return a `status` string, they do not raise on bad input images.
@@ -66,12 +66,32 @@ def to_topview(img, mask, H_road, topview_wh) -> tuple[np.ndarray, np.ndarray]  
 def patch_filter(top_img, top_mask, score_patches, cfg) -> tuple[np.ndarray, dict]
     # cells size=cfg patch.size stride=patch.stride via sliding_window_view; score only cells with >= min_candidates pixels,
     # one batched call; pixel survives if max score of covering cells > threshold. info: n_cells_scored, n_removed_pixels, ...
-def fit(top_mask, cfg) -> tuple[dict, str, dict]   # lanes {'left': (a,b)|None, 'right': ...}, status, info (peaks, inlier counts, ratios)
-def to_image(lanes, H_inv, topview_wh, eval_rows) -> dict    # {'left': np.ndarray x at eval_rows (nan if invalid), 'right': ...}
+def patch_scores(top_img, top_mask, score_patches, cfg) -> tuple[np.ndarray, dict]   # float32 max-covering-cell score map, -inf = unscored
+def weights_from_scores(score_map, top_mask, cfg) -> np.ndarray   # soft mode: P**lane.soft.gamma, lane.soft.unscored_weight if unscored, 0 off candidates
+def soft_weights(top_img, top_mask, score_patches, cfg) -> tuple[np.ndarray, dict]   # patch_scores + weights_from_scores
+def fit(top_mask, cfg, weights=None, expected_x=None) -> tuple[dict, str, dict]   # lanes {'left': coeffs|None, 'right': ...}, status, info (peaks, inlier counts, ratios, model, quad_fallback)
+    # expected_x [left, right] overrides the calibrated prior lane.fit.expected_x for peak picking (temporal mode).
+    # lane.fit.model quadratic: RANSAC on [y, y^2] (min_samples 3), |a| <= lane.fit.quad_max_abs_a (inside RANSAC and after the refit),
+    # inlier rows must span >= lane.fit.quad_min_span of the top-view height; otherwise that side falls back to the line fit.
+    # weights (soft mode): weighted column histogram; RANSAC on pixels with w >= lane.soft.min_weight, weighted final fit,
+    # min_inliers / min_ratio on inlier weight sums. weights=None is the unweighted fit.
+def ransac_quadratic(ys, xs, residual_threshold, max_trials, seed=0, sample_weight=None, max_abs_a=None) -> tuple[tuple | None, np.ndarray | None]   # ((a,b,c), inliers)
+def lane_x(lane, ys) -> np.ndarray                 # x of a line or polynomial lane at TOP rows ys
+def fit_context(top_mask, cfg, weights=None) / pick_peaks(ctx, cfg, expected_x=None) / fit_side(ctx, peak, cfg)   # the three parts of fit()
+def to_image(lanes, H_inv, topview_wh, eval_rows) -> dict    # {'left': np.ndarray x at eval_rows (nan if invalid), 'right': ...}; evaluates lines and polynomials
 def lane_polyline_image(lane, H_inv, topview_wh, n=50) -> np.ndarray | None   # (n,2) image-space points for drawing
 def run_lanes(img, cam, cfg, score_patches=None) -> dict
-    # convenience: candidates -> to_topview -> (patch_filter if cfg lane.patch_filter) -> fit -> to_image.
-    # returns dict with keys: mask, top_img, top_mask, top_mask_filtered, lanes, status, x_at_rows, info, timings_ms
+    # convenience: candidates -> to_topview -> (CNN step if cfg lane.patch_filter: lane.patch_filter_mode hard = patch_filter,
+    # soft = soft_weights) -> fit -> to_image.
+    # returns dict with keys: mask, top_img, top_mask, top_mask_filtered, top_weights (soft mode, else None), lanes, status,
+    # x_at_rows, info, timings_ms
+def lane_evidence(img, cam, cfg, score_patches=None) -> dict   # candidates -> to_topview -> CNN step; shared by run_lanes and the clip loops
+def track_new() / track_step(track, meas, cal, cfg, h, w) / track_lanes(track, cfg, h) / sequence_step(track, ctx, cfg, fit_cache=None)
+    # temporal mode over one clip (frames in time order; main.clip_pass, ldw.clip_offsets and video.run_video loop over the frames):
+    # per frame lane_evidence -> fit_context -> sequence_step (peak prior = tracked bottom x per side, calibrated prior for an
+    # untracked side) -> per-side constant-position Kalman filter on the lane's x at the top / middle / bottom top-view rows
+    # (lane.temporal: q, r px^2; gate_px on the bottom x; re-acquire when both calibrated-prior sides sit ~one lane width
+    # (reacq_tol) from the track for reacq_k frames; drop a side after max_miss misses). An unreadable frame is track_step(track, {}, {}, ...).
 ```
 `lane_status = 'ok'` only if BOTH left and right are fitted; per-side None otherwise. (Metric uses per side.)
 
@@ -128,7 +148,7 @@ class FrameResult:
     image_id: str
     image_wh: tuple[int, int]
     H_road: np.ndarray
-    lanes: dict          # {'left': (a,b)|None, 'right': ...} top view
+    lanes: dict          # {'left': coeffs|None, 'right': ...} top view; (a,b) line or (a,b,c) quadratic
     lane_status: str
     lane_x_at_rows: dict # {'left': list, 'right': list}, original px at eval_rows
     lane_polylines: dict # {'left': (n,2) array or None, ...} original px for drawing
@@ -140,7 +160,84 @@ class FrameResult:
 def load_config(path) -> dict
 def run(image, image_id, boxes, cam, cfg, score_patches=None, classify_crops=None, refs=None) -> FrameResult
 def export(fr, image, out_dir) -> dict      # writes {id}_overlay.png, {id}_topview.png, {id}_geometry.json, appends rows to predictions.csv; returns paths
+    # geometry JSON lanes: {'model': <text>, 'params': {side: None | {'model': 'line'|'quadratic', 'coeffs': [..highest power first..],
+    #   'a', 'b'[, 'c']}}, ...}; top-level 'model' stays 'x = a*y + b in topview px' unless a quadratic lane is present.
 ```
 `main.py` subcommands: `prep`, `train`, `predict`, `evaluate`, `exp`, `demo`. `python main.py exp configs/E1.yaml` runs one experiment end to end.
 
 ## Config keys (see configs/E1.yaml for the full canonical file)
+
+## rsa/ldw.py, rsa/tracking.py, rsa/video.py  (phase 3: lane-departure warning, video mode; E7)
+
+```python
+# ldw.py: offset at image row ldw.row_y (710 = bottom row of the top view), IMAGE px, > 0 = vehicle right of lane centre.
+# ASSUMPTIONS: camera on the vehicle centre line (ldw.camera_x = 640); lane width ldw.lane_width_m = 3.7 m; metres use ONE
+# constant scale lane_width_m / calibrated_lane_width_px (lane.fit.expected_x mapped to the image, ~1006 px at y=710).
+def calibrated_lane_width_px(cfg, cam, row_y=None) -> float
+def lateral_offset(x_left, x_right, camera_x, lane_width_px) -> tuple[float, int]   # (offset px or nan, sides used 0/1/2); one side: centre = side +- width/2
+def px_to_m(offset_px, lane_width_px, lane_width_m=3.7)
+def gt_bottom_x(lanes_gt, h_samples, img_w, row_y, max_extrap_px=160.0) -> dict    # GT ego x at row_y (line through lowest 5 labeled samples)
+def warning_new() -> dict / warning_step(state, offset_m, threshold_m, k) -> dict    # state['on'] in {-1 left, 0, +1 right}; on after k frames above, off after k below; nan keeps state
+def warning_sequence(offsets_m, threshold_m, k) -> np.ndarray / gt_warning(offset_gt_m, threshold_m) -> np.ndarray
+def warning_metrics(pred, gt) -> dict            # sided: a TP needs the same side; accuracy, precision, recall, f1, counts
+def clip_offsets(frames, cam, cfg, scorer) -> dict   # single-frame cnn and cnn+temporal lane x at row_y per frame (one evidence pass)
+def offsets_cache(cfg, split, scorer=None, cam=None, limit=None) -> pd.DataFrame   # resumable runs/<name>/cache/<split>.jsonl
+def tune_ldw(offs, gt_m, cfg) -> tuple[dict, pd.DataFrame]   # VAL only: threshold_m (>= ldw.tune.min_gt_pos val positives, best cnn_temporal F1), then k per arm
+def run_e7(cfg, limit=None) -> dict              # writes runs/E7/{metrics.md, metrics.json, per_image.csv, per_image_val.csv, tune_grid.csv, tuned.yaml}
+
+# tracking.py: SORT-style, plain dict state. Boxes x, y, w, h IMAGE px. Kalman state [cx, cy, w, h, vcx, vcy, vw, vh].
+def iou_matrix(a, b) -> np.ndarray / associate(pred_boxes, det_boxes, iou_thr) -> (matches, unmatched_tracks, unmatched_dets)  # Hungarian (scipy linear_sum_assignment)
+def tracker_new() -> dict
+def tracker_step(state, det_boxes=None, det_probs=None, tc=None) -> tuple[dict, list[dict]]
+    # det_boxes None = frame without proposals (predict only). det_probs (N, K) CALIBRATED class probabilities.
+    # rows: track_id, x, y, width, height, label / prob (argmax of the MEAN probabilities of the track), raw_label / raw_prob
+    # (this frame's own CNN output, None if unobserved), observed, hits. tc = config video.track.
+def track_label(track) / all_tracks(state) / flip_rate(labels)
+
+# video.py
+def make_prob_classifier(weights_path, device=None, logit_bias='auto', temperature='auto')   # crops -> (N, K) calibrated probs
+def load_models(cfg, lane_weights=None, object_weights=None) -> (score_patches, probs_fn)      # load once, pass as models_
+def run_video(cfg, src, out_path, lane_weights=None, object_weights=None, propose_every=None, max_frames=None,
+              proposer=None, models_=None, write_video=True, progress=None) -> dict
+    # src: video file or folder of frames (natural order). Frames are center-cropped to 1280x720 (TuSimple camera yaml).
+    # Writes out_path (.mp4, fourcc video.fourcc = mp4v), <stem>_tracks.csv, <stem>_frames.csv, <stem>_summary.json.
+    # Returns the summary (n_frames, fps, ms_per_frame, ms_per_stage, ldw, tracks stats, out paths, track_list).
+def run_proxy(cfg, out_dir='runs/video/proxy', propose_every=None, write_video=True) -> dict   # proxy stats, resumable
+def benchmark(cfg, out_path='runs/video/runtime.json', every_list=(1, 5, 10), n_clips=5) -> pd.DataFrame
+```
+Config blocks (configs/E7.yaml): `ldw` {row_y, camera_x, lane_width_m, gt_max_extrap_px, crossing_frac, threshold_m, k_hyst,
+k_temporal, tune}, `video` {proposer, propose_every, device, det_score_thr, det_min_side, sw_score_thr, fps, fourcc, max_frames,
+ldw, track {iou_thr, max_age, min_hits, q_pos, q_vel, r}, proxy {split, every, propose_every}}.
+No ground-truth tracks exist in our data: tracking is reported with proxy statistics only (track lengths, label flips).
+
+## rsa/distance.py (phase 3 feature C; E8)
+```
+# Frames: PLANE m X = sx*u, Y = -sy*v (TOP px); VEHICLE: forward_m = Y - C_Y, lateral_m = X - C_X.
+# ASSUMPTIONS: flat road, box bottom-centre on the road, lane width 3.7 m, dash period 12.19 m, principal point = image
+# centre, class heights distance.class_height_m. sx, sy MEASURED on TuSimple train (runs/E8/calib.yaml).
+def build_camera(cfg, cam=None) -> dict          # K, R, t, f, C, height_m, pitch_deg, sx, sy, H_road, image_wh, status
+def camera_from_homography(H_road, sx, sy, image_wh, principal_point=None) -> dict   # f from |r1| = |r2|
+def ground_points(xy, camera) -> dict            # forward_m, lateral_m, v_top, valid (below horizon)
+def size_depth(h_px, H_real, f) / depth_to_forward(xy, depth, camera)
+def estimate_distances(boxes, labels, cfg, camera, image_wh=None) -> list[dict]
+    # {distance_m, method 'ground_plane'|'size_prior'|'none', ground_m, lateral_m, size_m, ground_sigma_1px_m, flags}
+    # flags: outside_ground_plane, beyond_calibrated_range, truncated_bottom, truncated_top, unknown_class_height,
+    # high_variance_class, camera_mismatch (method 'none')
+def distance_label(d) -> str
+def run_e8(cfg, limit=None) -> dict              # runs/E8/*
+```
+
+## rsa/gradcam.py (phase 3 feature D: Grad-CAM; E9)
+```
+# Hand-written Grad-CAM: forward hook + tensor gradient hook (no module backward hook: our ReLUs are in place).
+# Maps float32 (N, H, W) in [0, 1] in CROP px. Explained class defaults to the GUI's class (argmax after the logit bias).
+DEFAULT_LAYER = {'ObjectCNN': 'features.2.2', 'LaneCNN': 'features.2.2'}   # chosen on val (runs/E9/tuned.yaml)
+def gradcam(model, x, target_class=None, layer=None, logit_bias=None, return_logits=False) -> np.ndarray
+def overlay(img_bgr, heat, alpha=0.45, colormap=cv2.COLORMAP_JET, size=None) -> np.ndarray
+def explain_crop(model_or_weights, crop_bgr, target_class=None, layer=None, logit_bias='auto', temperature='auto',
+                 device='cpu', alpha=0.45, size=192, return_info=False)   # overlay or (overlay, {class, class_name, prob, probs, heat})
+def explain_box(model_or_weights, image_bgr, box_xywh, crop=64, pad=0.10, **explain_crop_kwargs)
+def load_explainer(weights_path, device='cpu', logit_bias='auto', temperature='auto') -> (model, bias, T)
+def deletion_insertion(model, crops, heat, target, steps=64, ...) -> dict
+def run_e9(cfg, limit=None) -> dict   # runs/E9/*
+```

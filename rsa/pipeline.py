@@ -14,6 +14,7 @@ pipeline can be tested without them.
 """
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import logging
@@ -36,6 +37,7 @@ SIDES = ('left', 'right')
 H_ROAD_DIRECTION = 'image_px -> topview_px'
 H_REF_DIRECTION = 'reference_px -> image_px'
 LANE_MODEL = 'x = a*y + b in topview px'
+LANE_MODEL_QUAD = 'x = a*y^2 + b*y + c in topview px (per side: model tag, coeffs highest power first)'
 
 # Drawing colors (BGR).
 GREEN = (0, 200, 0)
@@ -91,6 +93,27 @@ def load_config(path: str) -> dict:
     return cfg
 
 
+def cfg_get(cfg: dict, dotted: str):
+    """cfg value at a dotted key such as 'lane.fit.min_inliers' (None if absent)."""
+    d = cfg
+    for k in dotted.split('.'):
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def cfg_set(cfg: dict, dotted: str, value) -> dict:
+    """Deep copy of cfg with one dotted key replaced (arms and grids change exactly one key)."""
+    c = copy.deepcopy(cfg)
+    d = c
+    keys = dotted.split('.')
+    for k in keys[:-1]:
+        d = d.setdefault(k, {})
+    d[keys[-1]] = value
+    return c
+
+
 def _mod(name: str):
     """Import rsa.<name> lazily; tests replace it via sys.modules."""
     return importlib.import_module(f'rsa.{name}')
@@ -125,7 +148,7 @@ def run(image, image_id, boxes, cam, cfg, score_patches=None, classify_crops=Non
             'patch_filter': use_filter}
 
     lane = _lane_path(image, cam, cfg, score_patches if use_filter else None, timings, info)
-    box_df = _object_path(image, image_id, boxes, cfg, classify_crops, timings, info)
+    box_df = _object_path(image, boxes, cfg, classify_crops, timings, info)
     signs = _sign_path(image, refs, cfg, timings, info)
 
     timings['total'] = _ms(t_all)
@@ -202,7 +225,7 @@ def clip_box(x, y, bw, bh, img_w, img_h, min_side=2.0):
     return x0, y0, x1 - x0, y1 - y0
 
 
-def _object_path(image, image_id, boxes, cfg, classify_crops, timings, info) -> pd.DataFrame:
+def _object_path(image, boxes, cfg, classify_crops, timings, info) -> pd.DataFrame:
     """Classify every supplied box with one batched call. Rows are never dropped.
 
     Output keeps the input columns image_id,x,y,width,height (values unchanged) and appends
@@ -377,7 +400,8 @@ def render_topview(fr: FrameResult) -> np.ndarray:
     for side in SIDES:
         ab = fr.lanes.get(side)
         if ab is not None:
-            pts = np.stack([ab[0] * ys + ab[1], ys], axis=1)
+            # coefficients highest power first: (a, b) line or (a, b, c) quadratic
+            pts = np.stack([np.polyval(np.asarray(ab, float), ys), ys], axis=1)
             cv2.polylines(out, [np.round(pts).astype(np.int32)], False, GREEN, 3, cv2.LINE_AA)
     cv2.putText(out, 'top view, arbitrary scale', (10, th - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, WHITE, 2, cv2.LINE_AA)
     if fr.lane_status != 'ok':
@@ -413,12 +437,29 @@ def _count(v):
     return int(a) if a.ndim == 0 else int(np.count_nonzero(a))
 
 
+def lane_params(lane):
+    """Geometry-JSON entry of one TOP-frame lane: model tag, coefficient list (highest power first,
+    np.polyval order), and the same coefficients by name (a, b[, c]); None for a missing lane."""
+    if lane is None:
+        return None
+    coeffs = [float(v) for v in lane]
+    tag = {2: 'line', 3: 'quadratic'}.get(len(coeffs), f'poly{len(coeffs) - 1}')
+    return {'model': tag, 'coeffs': coeffs, **dict(zip('abc', coeffs))}
+
+
+def lane_model_text(lanes: dict) -> str:
+    """Top-level model string: the line text (unchanged) unless a quadratic lane is present."""
+    if any(v is not None and len(v) == 3 for v in lanes.values()):
+        return LANE_MODEL_QUAD
+    return LANE_MODEL
+
+
 def geometry_record(fr: FrameResult) -> dict:
     """Plain-dict geometry record: homographies with directions, lane models, sign matches, timings."""
     H_inv = fr.info.get('H_inv')
     if H_inv is None and np.all(np.isfinite(fr.H_road)):
         H_inv = np.linalg.inv(fr.H_road)
-    lanes = {s: (None if fr.lanes.get(s) is None else {'a': fr.lanes[s][0], 'b': fr.lanes[s][1]}) for s in SIDES}
+    lanes = {s: lane_params(fr.lanes.get(s)) for s in SIDES}
     signs = [{'ref_id': s.get('ref_id'), 'status': s.get('status'), 'n_matches': s.get('n_matches'),
               'inliers': _count(s.get('inliers')), 'H_ref_to_img': s.get('H_ref_to_img'),
               'direction': H_REF_DIRECTION, 'corners_img': s.get('corners_img')} for s in fr.signs]
@@ -429,7 +470,7 @@ def geometry_record(fr: FrameResult) -> dict:
         'H_road': {'matrix': fr.H_road, 'direction': H_ROAD_DIRECTION},
         'H_inv': {'matrix': H_inv, 'direction': 'topview_px -> image_px'},
         'camera': fr.info.get('camera'),
-        'lanes': {'model': LANE_MODEL, 'params': lanes, 'status': fr.lane_status,
+        'lanes': {'model': lane_model_text(fr.lanes), 'params': lanes, 'status': fr.lane_status,
                   'eval_rows_image_px': fr.info.get('eval_rows'),
                   'x_at_eval_rows_image_px': fr.lane_x_at_rows,
                   'patch_filter': fr.info.get('patch_filter'), 'info': fr.info.get('lane_info')},

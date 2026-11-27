@@ -1,0 +1,20 @@
+model: object_cnn
+data: object_crops
+epochs: 30
+batch: 128
+lr: 0.001
+weight_decay: 0.0001
+patience: 30
+augment: false
+seed: 0
+loss: ce
+focal_gamma: 2.0
+class_weights: none
+sampler: balanced
+label_smoothing: 0.0
+classes:
+- background
+- car
+- bus
+- motorcycle
+device: auto

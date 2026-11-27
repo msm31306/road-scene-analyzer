@@ -221,3 +221,199 @@ def test_dashed_ego_line_beside_solid_lines():
         truth = VP[0] + (bottom[side] - VP[0]) * (rows - VP[1]) / (710.0 - VP[1])
         err = np.abs(res['x_at_rows'][side] - truth)
         assert err.max() < 10.0, (side, err, res['info']['fit'])
+
+
+# ---------------------------------------------------------------- soft CNN mode (P(lane) as evidence weight)
+
+def soft_cfg(unscored_weight=0.5, min_weight=0.1, gamma=1):
+    cfg = cfg_with(patch_filter=True, patch_filter_mode='soft')
+    cfg['lane']['soft'] = {'unscored_weight': unscored_weight, 'min_weight': min_weight, 'gamma': gamma}
+    return cfg
+
+
+def test_soft_all_ones_scorer_reproduces_classical_fit():
+    """Weights all 1 (scored cells P=1, unscored weight 1): same peaks, same lines (float tolerance)."""
+    img = make_road()
+    classical = lanes.run_lanes(img, CAM, cfg_with(patch_filter=False))
+    soft = lanes.run_lanes(img, CAM, soft_cfg(unscored_weight=1.0), score_patches=lambda p: np.ones(len(p)))
+    assert np.all(soft['top_weights'][soft['top_mask'] > 0] == 1.0)
+    assert soft['info']['fit']['peaks'] == classical['info']['fit']['peaks']
+    assert soft['status'] == classical['status'] == 'ok'
+    for side in ('left', 'right'):
+        np.testing.assert_allclose(soft['lanes'][side], classical['lanes'][side], atol=1e-6)
+        assert soft['info']['fit'][side]['n_inliers'] == pytest.approx(classical['info']['fit'][side]['n_inliers'])
+    # the default neutral weight for unscored (sparse) pixels barely moves the fit on this road
+    soft05 = lanes.run_lanes(img, CAM, soft_cfg(unscored_weight=0.5), score_patches=lambda p: np.ones(len(p)))
+    for side in ('left', 'right'):
+        assert np.nanmax(np.abs(soft05['x_at_rows'][side] - classical['x_at_rows'][side])) < 1.0
+
+
+def test_soft_weights_math():
+    """w = P**gamma on scored pixels, unscored_weight where no scored cell covers, 0 off the candidates."""
+    score_map = np.array([[0.8, 0.8, -np.inf], [0.5, 0.0, -np.inf]], np.float32)
+    mask = np.array([[255, 0, 255], [255, 255, 0]], np.uint8)
+    w = lanes.weights_from_scores(score_map, mask, soft_cfg(unscored_weight=0.4, gamma=2))
+    np.testing.assert_allclose(w, [[0.64, 0.0, 0.4], [0.25, 0.0, 0.0]], atol=1e-6)
+
+
+def _two_column_mask(h=720, w=640):
+    """Top-view mask: column A at x=140 (100 % rows), column B at x=200 (50 % rows), right lane x=500."""
+    m = np.zeros((h, w), np.uint8)
+    m[:, 140] = 255
+    m[::2, 200] = 255
+    m[:, 500] = 255
+    return m
+
+
+def test_weighted_histogram_peak_choice():
+    """Histogram = sum of weights per column: 360 px at w=0.2 (mass 72) loses to 180 px at w=1 (mass 180)."""
+    m = _two_column_mask()
+    cfg = soft_cfg(min_weight=0.1)
+    cfg['lane']['fit'] = dict(cfg['lane']['fit'], min_inliers=50)
+    _, _, info_u = lanes.fit(m, cfg)                                   # unweighted: counts 360 vs 180
+    assert 140 in info_u['peaks'] and 200 not in info_u['peaks']       # distance 150 keeps the taller one
+    wts = np.where(m > 0, 1.0, 0.0).astype(np.float32)
+    wts[:, 140] = 0.2
+    _, _, info_w = lanes.fit(m, cfg, weights=wts)
+    assert 200 in info_w['peaks'] and 140 not in info_w['peaks']
+
+
+@pytest.mark.parametrize('crack_w', [0.05, 0.2])   # below min_weight (dropped from RANSAC) and above it (weighted only)
+def test_soft_fit_ignores_low_confidence_crack(crack_w):
+    """A dense bright crack beside a dashed ego line: the unweighted fit locks onto the crack, the soft
+    fit (crack has low CNN weight) recovers the true line."""
+    h, w = 720, 640
+    m = np.zeros((h, w), np.uint8)
+    true_x, crack_x = 140, 186
+    for y0 in range(0, h, 100):                     # dashed ego line, duty 0.4, 2 px wide
+        m[y0:y0 + 40, true_x - 1:true_x + 1] = 255
+    m[:, crack_x - 2:crack_x + 2] = 255             # solid crack, 4 px wide: taller peak
+    m[:, 499:501] = 255                             # right ego line
+    wts = np.where(m > 0, 0.97, 0.0).astype(np.float32)
+    wts[:, crack_x - 2:crack_x + 2] = crack_w
+    cfg = soft_cfg(min_weight=0.1)
+    lanes_u, status_u, _ = lanes.fit(m, cfg)
+    lanes_s, status_s, info_s = lanes.fit(m, cfg, weights=wts)
+    ys = np.arange(0, h, 50)
+    xu = lanes_u['left'][0] * ys + lanes_u['left'][1]
+    xs = lanes_s['left'][0] * ys + lanes_s['left'][1]
+    assert np.abs(xu - crack_x).max() < 3            # unweighted is pulled onto the crack
+    assert status_s == 'ok' and np.abs(xs - (true_x - 0.5)).max() < 1.5
+    assert abs(info_s['left']['peak'] - true_x) <= 2
+    assert isinstance(info_s['left']['n_inliers'], float)   # weighted inlier mass
+
+
+def test_soft_mode_needs_scorer_and_valid_mode():
+    with pytest.raises(ValueError):
+        lanes.run_lanes(make_road(), CAM, soft_cfg())
+    bad = cfg_with(patch_filter=True, patch_filter_mode='fuzzy')
+    with pytest.raises(ValueError):
+        lanes.run_lanes(make_road(), CAM, bad, score_patches=lambda p: np.ones(len(p)))
+
+
+# ---------------------------------------------------------------- E1b: line model unchanged, temporal smoothing
+
+def test_line_config_reproduces_pre_quadratic_results_exactly():
+    """Golden values printed by the lane code BEFORE the quadratic / temporal refactor (2026-11-26):
+    the default line model must give bit-identical coefficients."""
+    golden = {'road': {'left': (-0.0008413652175215219, 162.16975997162285),
+                       'right': (0.0021715757501109397, 477.9198088566355)},
+              'mixed': {'left': (-0.007591690699118838, 183.6469103808531),
+                        'right': (0.006046548667412397, 396.64052121372055)}}
+    for name, img in (('road', make_road()), ('mixed', make_mixed_road()[0])):
+        for c in (cfg_with(patch_filter=False), copy.deepcopy(CFG)):
+            c['lane']['patch_filter'] = False
+            c['lane']['fit'] = {k: v for k, v in c['lane']['fit'].items()
+                                if k != 'model' or c is not CFG}      # also without the key (old configs)
+            res = lanes.run_lanes(img, CAM, c)
+            assert res['lanes'] == golden[name], (name, res['lanes'])
+
+
+def temporal_cfg(**t):
+    cfg = cfg_with(patch_filter=False)
+    cfg['lane']['temporal'] = {'q': 16.0, 'r': 16.0, 'gate_px': 60.0, 'reacq_k': 3, 'reacq_tol': 0.25,
+                               'max_miss': 5, **t}
+    return cfg
+
+
+def test_temporal_constant_scene_equals_single_frame():
+    img = make_road()
+    for model in ('line', 'quadratic'):
+        cfg = temporal_cfg()
+        cfg['lane']['fit']['model'] = model
+        one = lanes.run_lanes(img, CAM, cfg)
+        track = lanes.track_new()
+        for _ in range(6):                    # the clip loop of main.clip_pass / ldw.clip_offsets
+            ev = lanes.lane_evidence(img, CAM, cfg)
+            track, _ = lanes.sequence_step(track, lanes.fit_context(ev['fit_mask'], cfg, ev['top_weights']), cfg)
+        h = CAM['topview_wh'][1]
+        seq = lanes.track_lanes(track, cfg, h)
+        x_seq = lanes.to_image(seq, lanes.road_homography(CAM)[1], CAM['topview_wh'], cfg['eval_rows'])
+        assert one['status'] == 'ok' and all(seq[side] is not None for side in ('left', 'right'))
+        for side in ('left', 'right'):
+            assert len(seq[side]) == len(one['lanes'][side])
+            assert np.allclose(seq[side], one['lanes'][side], rtol=0, atol=1e-6)
+            assert np.allclose(x_seq[side], one['x_at_rows'][side], atol=1e-6, equal_nan=True)
+        assert track['n_rejected'] == 0
+
+
+def _top_mask(cols):
+    m = np.zeros((720, 640), np.uint8)
+    for x in cols:
+        cv2.line(m, (int(x), 0), (int(x), 719), 255, 6)
+    return m
+
+
+def test_single_outlier_frame_does_not_flip_boundary():
+    """Frame 4 loses the true left line and shows only one a lane width further left. The single-frame
+    fit jumps there; the tracked fit is gated and keeps the boundary."""
+    cfg = temporal_cfg()
+    good, bad = _top_mask([150, 490]), _top_mask([40, 490])
+    single, _, _ = lanes.fit(bad, cfg)
+    assert abs(single['left'][1] - 40) < 3                          # the single-frame result flips
+    track = lanes.track_new()
+    for m in [good] * 3 + [bad] + [good] * 2:
+        track, info = lanes.sequence_step(track, lanes.fit_context(m, cfg), cfg)
+        out = lanes.track_lanes(track, cfg, 720)
+        assert abs(lanes.lane_x(out['left'], [719.0])[0] - 150) < 3, info['step']
+    assert track['n_rejected'] == 1 and track['n_reacquired'] == 0
+
+
+def test_failed_frame_is_prediction_only():
+    cfg = temporal_cfg()
+    track = lanes.track_new()
+    for m in [_top_mask([150, 490]), np.zeros((720, 640), np.uint8)]:
+        track, info = lanes.sequence_step(track, lanes.fit_context(m, cfg), cfg)
+    assert info['step'] == {'left': 'missing', 'right': 'missing'}
+    out = lanes.track_lanes(track, cfg, 720)
+    assert abs(lanes.lane_x(out['right'], [719.0])[0] - 490) < 3
+
+
+def test_sustained_shift_is_reacquired_after_k_frames():
+    """Lane change: from some frame on, both boundaries sit one lane width (expected_x spacing) to the
+    left in every frame. The gate rejects them, then after reacq_k frames the track takes them over."""
+    k = 3
+    cfg = temporal_cfg(reacq_k=k)
+    lw = cfg['lane']['fit']['expected_x'][1] - cfg['lane']['fit']['expected_x'][0]
+    old = {'left': (0.0, 150.0), 'right': (0.0, 490.0)}
+    new = {s: (0.0, v[1] - lw) for s, v in old.items()}
+    track = lanes.track_new()
+    for _ in range(4):
+        track, _ = lanes.track_step(track, old, old, cfg, 720, 640)
+    for i in range(1, k + 1):
+        track, info = lanes.track_step(track, new, new, cfg, 720, 640)
+        x = {s: lanes.lane_x(lanes.track_lanes(track, cfg, 720)[s], [719.0])[0] for s in ('left', 'right')}
+        if i < k:
+            assert info == {'left': 'rejected', 'right': 'rejected'}
+            assert abs(x['left'] - 150) < 1e-6 and abs(x['right'] - 490) < 1e-6
+        else:
+            assert info == {'left': 'reacquired', 'right': 'reacquired'}
+            assert abs(x['left'] - (150 - lw)) < 1e-6 and abs(x['right'] - (490 - lw)) < 1e-6
+    # a shift on ONE side only (off-centre pick of the calibrated prior) never re-acquires
+    track = lanes.track_new()
+    for _ in range(4):
+        track, _ = lanes.track_step(track, old, old, cfg, 720, 640)
+    half = {'left': new['left'], 'right': old['right']}
+    for _ in range(2 * k):
+        track, _ = lanes.track_step(track, old, half, cfg, 720, 640)
+    assert track['n_reacquired'] == 0

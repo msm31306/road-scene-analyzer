@@ -112,6 +112,41 @@ def detector_proposals(img_bgr, score_thr=0.4, min_side=16, device='cpu', nms_io
     return out.reset_index(drop=True)
 
 
+def clean_proposals(props: pd.DataFrame, img_wh, contain_thr=0.85, hood_bottom=0.95, hood_width=0.6) -> pd.DataFrame:
+    """GUI/video post-filter for detector proposals (not used by any reported experiment).
+
+    1) Ego hood: on dash-cam footage that shows the own bonnet, the detector proposes it as a car. A box whose
+       bottom is at >= hood_bottom * H and whose width is >= hood_width * W is dropped (assumption: a real
+       vehicle that wide and that close is rare while driving).
+    2) Part duplicates: NMS misses a small box lying inside a bigger one (low IoU). A box is dropped when
+       >= contain_thr of its own area lies inside a larger kept box with a higher proposal score.
+    """
+    if props is None or len(props) == 0:
+        return props
+    w, h = img_wh
+    b = props[['x', 'y', 'width', 'height']].to_numpy(float)
+    hood = (b[:, 1] + b[:, 3] >= hood_bottom * h) & (b[:, 2] >= hood_width * w)
+    order = np.argsort(-props['proposal_score'].to_numpy(float), kind='stable')
+    kept = []
+    for i in order:
+        if hood[i]:
+            continue
+        x1, y1, x2, y2 = b[i, 0], b[i, 1], b[i, 0] + b[i, 2], b[i, 1] + b[i, 3]
+        area = max(b[i, 2] * b[i, 3], 1e-9)
+        inside = False
+        for j in kept:
+            if b[j, 2] * b[j, 3] <= area:
+                continue
+            iw = min(x2, b[j, 0] + b[j, 2]) - max(x1, b[j, 0])
+            ih = min(y2, b[j, 1] + b[j, 3]) - max(y1, b[j, 1])
+            if iw > 0 and ih > 0 and iw * ih / area >= contain_thr:
+                inside = True
+                break
+        if not inside:
+            kept.append(i)
+    return props.iloc[sorted(kept)].reset_index(drop=True)
+
+
 def window_grid(img_wh, horizon_y, sizes=(48, 80, 128, 192), stride_frac=0.5, below_frac=0.25):
     """(N, 4) float x, y, w, h square windows for the sliding-window search.
 

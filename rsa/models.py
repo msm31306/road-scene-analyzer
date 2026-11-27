@@ -230,20 +230,103 @@ def make_patch_scorer(weights_path, device=None, batch=1024):
     return score_patches
 
 
-def make_crop_classifier(weights_path, device=None, model_name=None, batch=512):
+def load_logit_bias(weights_path, logit_bias='auto'):
+    """Resolve the post-hoc logit bias for a checkpoint -> float32 (K,) array or None.
+    logit_bias: None (no bias), 'auto' (bias.json next to the weights if it exists, written
+    by rsa.train.fit_logit_bias from VAL data), or a sequence of K numbers."""
+    if logit_bias is None:
+        return None
+    if isinstance(logit_bias, str):
+        path = os.path.join(os.path.dirname(weights_path), 'bias.json')
+        if logit_bias != 'auto' or not os.path.exists(path):
+            return None
+        import json
+        with open(path) as f:
+            logit_bias = json.load(f)['bias']
+    return np.asarray(logit_bias, np.float32)
+
+
+def load_temperature(weights_path, temperature='auto', bias=None):
+    """Resolve the temperature-scaling constant for a checkpoint -> float T > 0, or None.
+    temperature: None (off), 'auto' (temperature.json next to the weights if it exists, written
+    by rsa.train.fit_temperature_file from VAL logits; E6), or a positive number.
+    The file records the logit bias it was fitted after; 'auto' applies T only when that bias
+    equals `bias` (the one actually in use), since T fitted on biased logits is not the right
+    constant for unbiased ones. A mismatch logs a warning and returns None."""
+    if temperature is None:
+        return None
+    if isinstance(temperature, str):
+        path = os.path.join(os.path.dirname(weights_path), 'temperature.json')
+        if temperature != 'auto' or not os.path.exists(path):
+            return None
+        import json
+        with open(path) as f:
+            d = json.load(f)
+        fb = d.get('logit_bias')
+        same = (fb is None and bias is None) or (fb is not None and bias is not None and len(fb) == len(bias)
+                                                and np.allclose(fb, bias, atol=1e-6))
+        if not same:
+            import logging
+            logging.getLogger(__name__).warning('%s was fitted with logit bias %s, not %s: temperature not applied',
+                                                path, fb, None if bias is None else np.asarray(bias).tolist())
+            return None
+        temperature = d['temperature']
+    t = float(temperature)
+    if not t > 0:
+        raise ValueError(f'temperature must be > 0, got {t}')
+    return t
+
+
+def make_prob_classifier(weights_path, device=None, logit_bias='auto', temperature='auto', batch=512):
+    """Load an object classifier once and return probs(crops): uint8 (N, 64, 64, 3) BGR -> (N, K) float32
+    softmax((logits + bias) / T) in CLASSES order (bias / T: see load_logit_bias / load_temperature; None = off).
+    The full matrix is what per-track smoothing (rsa.video) averages; make_crop_classifier takes argmax / max.
+    probs.info holds the resolved bias, temperature and class list; probs.model_name the checkpoint's model."""
+    device = get_device(device if device is not None else 'auto')
+    model, ckpt = load_checkpoint(weights_path, device)
+    bias = load_logit_bias(weights_path, logit_bias)
+    temp = load_temperature(weights_path, temperature, bias)
+    k = int(ckpt['num_classes'])
+
+    def raw(crops):
+        crops = np.asarray(crops)
+        if len(crops) == 0:
+            return np.zeros((0, k), np.float32)
+        logits = predict_logits(model, crops, device, batch)
+        if bias is not None:
+            logits = logits + bias                          # float64 when the bias is
+        if temp is not None:
+            logits = logits / temp
+        z = logits - logits.max(1, keepdims=True)          # stable softmax
+        e = np.exp(z)
+        return e / e.sum(1, keepdims=True)
+
+    def probs(crops):
+        return raw(crops).astype(np.float32)
+
+    probs.raw = raw                                         # unrounded, for argmax / max (make_crop_classifier)
+    probs.info = {'logit_bias': None if bias is None else bias.tolist(), 'temperature': temp,
+                  'classes': list(ckpt.get('classes') or [])}
+    probs.model_name = ckpt['model_name']
+    return probs
+
+
+def make_crop_classifier(weights_path, device=None, model_name=None, batch=512, logit_bias=None,
+                         temperature=None):
     """Load an object classifier once and return classify(crops): uint8 (N, 64, 64, 3) BGR
     -> (labels int64 (N,) in CLASSES order, scores float32 (N,) = max softmax prob).
     model_name is accepted for the contract but the checkpoint already records it; if both
-    are given they must agree (guards against loading the wrong file)."""
-    device = get_device(device if device is not None else 'auto')
-    model, ckpt = load_checkpoint(weights_path, device)
-    if model_name is not None and model_name != ckpt['model_name']:
-        raise ValueError(f'{weights_path} holds {ckpt["model_name"]}, not {model_name}')
+    are given they must agree (guards against loading the wrong file).
+    logit_bias (see load_logit_bias) is added to the logits before softmax/argmax. Default
+    None: plain argmax, so E2/E3 and the pipeline stay exactly as before.
+    temperature (see load_temperature; E6) divides the (biased) logits by T > 0 before the
+    softmax: labels are unchanged, scores become calibrated probabilities. Default None (off)."""
+    probs = make_prob_classifier(weights_path, device, logit_bias, temperature, batch)
+    if model_name is not None and model_name != probs.model_name:
+        raise ValueError(f'{weights_path} holds {probs.model_name}, not {model_name}')
 
     def classify_crops(crops):
-        logits = predict_logits(model, np.asarray(crops), device, batch)
-        z = logits - logits.max(1, keepdims=True)          # stable softmax
-        p = np.exp(z) / np.exp(z).sum(1, keepdims=True)
+        p = probs.raw(crops)
         if len(p) == 0:
             return np.zeros(0, np.int64), np.zeros(0, np.float32)
         return p.argmax(1).astype(np.int64), p.max(1).astype(np.float32)

@@ -194,33 +194,6 @@ def match(image: np.ndarray, refs: list[dict], cfg: dict, model: str | None = No
     return results
 
 
-def synthetic_background(rng: np.random.Generator, wh: tuple[int, int] = SCENE_WH) -> np.ndarray:
-    """A textured fake road scene (BGR uint8) for tests and E4 when no real frames are at hand.
-
-    Sky gradient, grey asphalt with noise, dashed lane paint and random rectangles, so the
-    scene has its own SIFT features that act as distractors for the matcher.
-    """
-    w, h = wh
-    img = np.zeros((h, w, 3), np.uint8)
-    horizon = h // 2
-    sky = np.linspace(230, 150, horizon)[:, None, None]          # bright at top, darker to horizon
-    img[:horizon] = (sky * np.array([1.0, 0.85, 0.6])).astype(np.uint8)  # bluish (BGR)
-    img[horizon:] = 90
-    noise = rng.normal(0, 12, (h, w, 1))
-    img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-    for x0 in (w * 0.3, w * 0.7):                     # two dashed lane lines in perspective
-        for t in np.arange(0.0, 1.0, 0.12):
-            y1, y2 = horizon + t * (h - horizon), horizon + (t + 0.06) * (h - horizon)
-            xa = w / 2 + (x0 - w / 2) * (y1 - horizon) / (h - horizon)
-            xb = w / 2 + (x0 - w / 2) * (y2 - horizon) / (h - horizon)
-            cv2.line(img, (int(xa), int(y1)), (int(xb), int(y2)), (230, 230, 230), 6)
-    for _ in range(int(rng.integers(5, 12))):          # buildings / cars as clutter
-        x, y = int(rng.integers(0, w - 60)), int(rng.integers(horizon - 150, h - 60))
-        cv2.rectangle(img, (x, y), (x + int(rng.integers(30, 160)), y + int(rng.integers(20, 120))),
-                      tuple(int(c) for c in rng.integers(0, 255, 3)), -1)
-    return img
-
-
 def _fit_background(background: np.ndarray, wh: tuple[int, int], rng) -> np.ndarray:
     """Resize (keeping aspect) then random-crop any BGR background to exactly wh."""
     w, h = wh
@@ -309,11 +282,6 @@ def quad_diagonal(corners: np.ndarray) -> float:
     in the scene, used to normalize corner error so thresholds transfer across sign sizes."""
     c = np.asarray(corners, np.float64)
     return float((np.linalg.norm(c[2] - c[0]) + np.linalg.norm(c[3] - c[1])) / 2)
-
-
-def corner_error_norm(H_est, corners_true, ref_corners) -> float:
-    """corner_error divided by the TRUE quad's diagonal (unitless; inf if H_est is None)."""
-    return corner_error(H_est, corners_true, ref_corners) / max(quad_diagonal(corners_true), 1e-9)
 
 
 def _is_success(status: str, err_norm: float, sc: dict) -> bool:

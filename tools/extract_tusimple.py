@@ -19,6 +19,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--zip', default='data/_kaggle/tusimple.zip')
     ap.add_argument('--out', default='data/tusimple')
+    ap.add_argument('--all-frames-for', nargs='*', default=[],
+                    help='split files (e.g. splits/tusimple_val.txt splits/tusimple_test.txt) whose clips get '
+                         'all 20 frames, for temporal smoothing; other clips keep only the labeled frame 20')
     a = ap.parse_args()
     zf = zipfile.ZipFile(a.zip)
     names = zf.namelist()
@@ -46,6 +49,29 @@ def main():
             with zf.open(member) as src, open(dst, 'wb') as f:
                 f.write(src.read())
             counts['ok'] += 1
+    # Optional: frames 1..19 of chosen clips (unlabeled; used only as temporal context before frame 20).
+    want = set()
+    for sp in a.all_frames_for:
+        for line in open(sp):
+            raw = line.strip()
+            if raw:
+                want.add(os.path.dirname(raw))
+    if want:
+        allidx = {n[n.index('clips/'):]: n for n in names if '/clips/' in n and n.endswith('.jpg')}
+        for clip in sorted(want):
+            for k in range(1, 20):
+                rel = f'{clip}/{k}.jpg'
+                dst = os.path.join(a.out, rel)
+                if os.path.exists(dst) and os.path.getsize(dst) > 0:
+                    counts['skip'] += 1
+                    continue
+                member = allidx.get(rel)
+                if member is None:
+                    counts['missing'] += 1
+                    continue
+                with zf.open(member) as src, open(dst, 'wb') as f:
+                    f.write(src.read())
+                counts['ok'] += 1
     print(json.dumps(counts))
 
 

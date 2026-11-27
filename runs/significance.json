@@ -1,0 +1,161 @@
+{
+  "classification": [
+    {
+      "experiment": "E2",
+      "a": "dense",
+      "b": "cnn",
+      "mcnemar_per_seed": [
+        {
+          "seed": 0,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 2169,
+          "n10_a_right_b_wrong": 227,
+          "p_value": 0.0,
+          "acc_a": 0.6283792523606261,
+          "acc_b": 0.8795757340576899
+        },
+        {
+          "seed": 1,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 2331,
+          "n10_a_right_b_wrong": 217,
+          "p_value": 0.0,
+          "acc_a": 0.6041909196740396,
+          "acc_b": 0.8776354934678566
+        },
+        {
+          "seed": 2,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 2221,
+          "n10_a_right_b_wrong": 244,
+          "p_value": 0.0,
+          "acc_a": 0.6278618548700039,
+          "acc_b": 0.8835855646100116
+        }
+      ],
+      "macro_f1_seed_test": {
+        "n_seeds": 3,
+        "diffs": [
+          0.26291120655848554,
+          0.2618214097702738,
+          0.25108437779355
+        ],
+        "mean_diff": 0.25860566470743646,
+        "p_value_ttest_rel": 0.0002128816580361553
+      }
+    },
+    {
+      "experiment": "E3",
+      "a": "noaug",
+      "b": "aug",
+      "mcnemar_per_seed": [
+        {
+          "seed": 0,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 298,
+          "n10_a_right_b_wrong": 373,
+          "p_value": 0.0042459064349105805,
+          "acc_a": 0.8892769370068555,
+          "acc_b": 0.8795757340576899
+        },
+        {
+          "seed": 1,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 309,
+          "n10_a_right_b_wrong": 396,
+          "p_value": 0.0011844419740256894,
+          "acc_a": 0.8888888888888888,
+          "acc_b": 0.8776354934678566
+        },
+        {
+          "seed": 2,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 383,
+          "n10_a_right_b_wrong": 355,
+          "p_value": 0.3202802370787679,
+          "acc_a": 0.8799637821756564,
+          "acc_b": 0.8835855646100116
+        }
+      ],
+      "macro_f1_seed_test": {
+        "n_seeds": 3,
+        "diffs": [
+          -0.023364620519272794,
+          -0.019773155512981755,
+          0.0011409362279092283
+        ],
+        "mean_diff": -0.01399894660144844,
+        "p_value_ttest_rel": 0.20838910383927411
+      }
+    },
+    {
+      "experiment": "E5",
+      "a": "baseline",
+      "b": "baseline+bias",
+      "mcnemar_per_seed": [
+        {
+          "seed": 0,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 365,
+          "n10_a_right_b_wrong": 264,
+          "p_value": 6.463860869145179e-05,
+          "acc_a": 0.8892769370068555,
+          "acc_b": 0.9023412236450653
+        },
+        {
+          "seed": 1,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 307,
+          "n10_a_right_b_wrong": 126,
+          "p_value": 1.6122814805646163e-18,
+          "acc_a": 0.8888888888888888,
+          "acc_b": 0.9123011253395421
+        },
+        {
+          "seed": 2,
+          "n_items": 7731,
+          "n01_a_wrong_b_right": 365,
+          "n10_a_right_b_wrong": 103,
+          "p_value": 2.1170374885902244e-35,
+          "acc_a": 0.8799637821756564,
+          "acc_b": 0.9138533178114087
+        }
+      ],
+      "macro_f1_seed_test": {
+        "n_seeds": 3,
+        "diffs": [
+          0.035833109686283615,
+          0.0492226019443176,
+          0.07018770110270267
+        ],
+        "mean_diff": 0.05174780424443463,
+        "p_value_ttest_rel": 0.03535634388666357
+      }
+    }
+  ],
+  "signs_real_photos": {
+    "success_mcnemar_affine_vs_homography": {
+      "n_items": 23,
+      "n01_a_wrong_b_right": 3,
+      "n10_a_right_b_wrong": 1,
+      "p_value": 0.625,
+      "acc_a": 0.43478260869565216,
+      "acc_b": 0.5217391304347826
+    },
+    "corner_err_norm_diff_homography_minus_affine": {
+      "n": 20,
+      "n_nonfinite": 0,
+      "confidence": 0.95,
+      "n_resamples": 10000,
+      "seed": 0,
+      "se": 0.01167168047163177,
+      "low": -0.00047774587413643046,
+      "high": 0.05511488161405981,
+      "mean": 0.013884907715289293,
+      "statistic": 0.013884907715289293,
+      "method": "BCa"
+    },
+    "n_pairs_with_both_finite": 20,
+    "n_pairs_total": 23
+  }
+}

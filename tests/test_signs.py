@@ -1,5 +1,4 @@
 """Tests for rsa/signs.py on generated placeholder references and synthetic road backgrounds."""
-import copy
 import os
 import subprocess
 import sys
@@ -16,6 +15,33 @@ CFG = {'sign': {'model': 'homography', 'nfeatures': 2000, 'ratio': 0.75, 'ransac
                 'e4': {'n_per_ref': 4, 'strengths': ['mild', 'strong']}}}
 
 
+def synthetic_background(rng: np.random.Generator, wh: tuple[int, int] = signs.SCENE_WH) -> np.ndarray:
+    """A textured fake road scene (BGR uint8) used as the scene for the sign tests.
+
+    Sky gradient, grey asphalt with noise, dashed lane paint and random rectangles, so the
+    scene has its own SIFT features that act as distractors for the matcher.
+    """
+    w, h = wh
+    img = np.zeros((h, w, 3), np.uint8)
+    horizon = h // 2
+    sky = np.linspace(230, 150, horizon)[:, None, None]          # bright at top, darker to horizon
+    img[:horizon] = (sky * np.array([1.0, 0.85, 0.6])).astype(np.uint8)  # bluish (BGR)
+    img[horizon:] = 90
+    noise = rng.normal(0, 12, (h, w, 1))
+    img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+    for x0 in (w * 0.3, w * 0.7):                     # two dashed lane lines in perspective
+        for t in np.arange(0.0, 1.0, 0.12):
+            y1, y2 = horizon + t * (h - horizon), horizon + (t + 0.06) * (h - horizon)
+            xa = w / 2 + (x0 - w / 2) * (y1 - horizon) / (h - horizon)
+            xb = w / 2 + (x0 - w / 2) * (y2 - horizon) / (h - horizon)
+            cv2.line(img, (int(xa), int(y1)), (int(xb), int(y2)), (230, 230, 230), 6)
+    for _ in range(int(rng.integers(5, 12))):          # buildings / cars as clutter
+        x, y = int(rng.integers(0, w - 60)), int(rng.integers(horizon - 150, h - 60))
+        cv2.rectangle(img, (x, y), (x + int(rng.integers(30, 160)), y + int(rng.integers(20, 120))),
+                      tuple(int(c) for c in rng.integers(0, 255, 3)), -1)
+    return img
+
+
 @pytest.fixture(scope='module')
 def refs(tmp_path_factory):
     out = tmp_path_factory.mktemp('refs')
@@ -28,7 +54,7 @@ def refs(tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def background():
-    return signs.synthetic_background(np.random.default_rng(123))
+    return synthetic_background(np.random.default_rng(123))
 
 
 def test_identity_scene_matches(refs, background):
@@ -115,13 +141,9 @@ def test_nonconvex_quad_rejected(refs):
     assert signs._quad_ok(rc + 100, rc, (720, 1280))
 
 
-def test_corner_error_norm():
+def test_quad_diagonal():
     rc = signs.ref_corners_of(301, 401)          # diagonal of the true quad = 500 px
-    H = np.eye(3)
     assert signs.quad_diagonal(rc) == pytest.approx(500.0)
-    assert signs.corner_error_norm(H, rc + [3, 4], rc) == pytest.approx(5.0 / 500.0)
-    assert signs.corner_error_norm(None, rc, rc) == float('inf')
-
 
 def test_opencv_error_gets_failed_error_status(refs, background):
     bad = dict(refs[0], des=np.zeros((50, 64), np.float32))   # wrong descriptor width -> cv2.error

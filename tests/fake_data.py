@@ -241,7 +241,6 @@ def fake_cfg(tusimple_root, bdd_root, out_root, base=os.path.join(PROJECT_ROOT, 
         cfg = yaml.safe_load(fh)
     p = cfg['paths']
     p['tusimple_root'] = tusimple_root
-    p['bdd_root'] = bdd_root
     p['bdd_images'] = os.path.join(bdd_root, 'images', '100k')
     p['bdd_labels'] = {o: os.path.join(bdd_root, 'labels', 'det_20', f'det_{o}.json')
                        for o in ('train', 'val')}

@@ -91,3 +91,142 @@ false positives 1 of 102 opportunities for both. Key finding: under strong persp
 - TuSimple object boxes are pseudo-labels from a COCO detector, so the transfer row measures agreement with that detector, and it covers almost only car vs background.
 - Sign references are public-domain artwork, scenes are Commons photos; corner annotations were made by Claude, independently of the matcher (uncertainty 1.5 to 5 px, per entry in `annotations/sign_corners.json`).
 - The GUI's automatic box proposals use a pretrained COCO detector (optional extension per the brief); the class shown is our CNN's.
+
+## Phase 1 improvements (2026-11-26)
+
+### E1 third arm: CNN probabilities as soft evidence (`runs/E1/metrics.md`, tuned on val: gamma 2, unscored weight 1.0, min weight 0)
+Weighted column histogram for peak picking, weighted final RANSAC fit, inlier thresholds on summed weights
+(sklearn's RANSAC counts consensus unweighted, so weights act on the histogram and the final fit).
+
+| Arm | Valid | MAE (px) | Median (px) |
+|---|---|---|---|
+| classical | 0.956 | 14.11 | 7.23 |
+| CNN hard filter | 0.954 | 13.43 | 7.01 |
+| CNN soft weights | 0.952 | 13.69 | 7.16 |
+
+Soft minus classical: -0.02 px [-0.50, +0.51]; soft minus hard: +0.43 px [-0.05, +0.92]. Negative result: with the calibrated
+prior in place the remaining errors are mostly wrong-boundary choices (lane changes, off-centre driving), not false candidates,
+so weighting candidates cannot fix them. The hard filter stays the main CNN arm.
+
+### E5: motorcycle and bus precision (`runs/E5/metrics.md`, 3 seeds, nothing tuned on test)
+Diagnosis on val/test of the E3 no-aug models: the weak class scores were a PRECISION problem (motorcycle P 0.38-0.48, R about 0.8;
+bus P about 0.61, R about 0.9). Inverse-frequency class weights train as if all classes were equally common, so rare classes are
+over-predicted (102-147 test cars per seed called motorcycle; 260-310 cars called bus). False motorcycles are mostly dark night
+cars and tall cut-off car crops; misses are night, blur, heavy occlusion and rider-only crops.
+
+| Arm | Macro-F1 | Moto P | Moto R | Moto F1 | Bus F1 |
+|---|---|---|---|---|---|
+| baseline (CE, inverse weights; = E3 no-aug) | 0.779 +- 0.012 | 0.430 | 0.789 | 0.556 +- 0.044 | 0.733 |
+| baseline + per-class logit bias tuned on val | **0.830 +- 0.005** | 0.698 | 0.670 | **0.683 +- 0.005** | **0.789** |
+| focal loss (gamma 2, sqrt-inverse weights) | 0.762 +- 0.012 | 0.429 | 0.775 | 0.550 | 0.691 |
+| focal + bias | 0.827 +- 0.011 | 0.681 | 0.659 | 0.669 | 0.780 |
+| balanced sampler, plain CE | 0.778 +- 0.010 | 0.548 | 0.690 | 0.601 | 0.701 |
+| balanced + bias | 0.806 +- 0.005 | 0.612 | 0.651 | 0.630 | 0.759 |
+
+The val-tuned logit bias (no retraining) is the best fix; TuSimple pseudo-label accuracy also rises 0.928 -> 0.957.
+Caveat: val and test come from the same BDD split with the same class mix (cars capped at 3,000), so the bias is tuned to
+that mix; a deployment with a different mix would need its own validation set. The app and `predict` now use
+`runs/object_cnn_noaug_s0` + `bias.json` by default.
+
+### Significance (`runs/significance.md`, `tools/significance.py`)
+| Comparison | Exact McNemar per seed (same test crops) | Macro-F1 paired over seeds |
+|---|---|---|
+| E2 dense -> CNN | p < 0.001 in all 3 seeds | +0.259, paired t p = 0.0002 |
+| E3 no-aug -> aug | p = 0.004, 0.001, 0.32 (aug worse in 2 seeds) | -0.014, p = 0.21 |
+| E5 baseline -> + bias | p < 0.001 in all 3 seeds | +0.052, p = 0.035 |
+
+E4 real photos (23 sign instances): homography 0.52 vs affine 0.44 success, discordant 3 vs 1, exact McNemar p = 0.63; normalized
+corner error homography minus affine on the 20 pairs where both matched: +0.014 [-0.0005, +0.055]. So on this small real set the
+homography advantage is NOT shown; the clear advantage is on synthetic strong perspective (success 0.50 vs 0.06, n = 50).
+With 3 seeds the t-tests have low power: "not significant" there means "not shown".
+
+## Phase 2 improvements (2026-11-26)
+
+### E1b: curved lanes and temporal smoothing (`runs/E1b/metrics.md`; val run in `runs/E1b/val/`)
+Starts from the final E1 hard-CNN arm and changes one factor per arm. Frame 20 of each clip is scored exactly as in E1;
+the classical and cnn arms reproduce `runs/E1/per_image.csv` image for image (0 mismatches). Tuned on val only (`main.py tune configs/E1b.yaml --steps 45`):
+quadratic |a| cap 7.5e-5 (about 10 px of bend over the top view), min inlier span 0.3; Kalman q 4, r 16 px^2, gate 20 px, re-acquire k 3.
+The temporal grid was extended once because the first optimum sat on the grid edge.
+
+| Arm (test, 2,782 clips) | Valid | MAE (px) | Median (px) | MAE diff vs cnn, 95% BCa CI | Valid diff vs cnn |
+|---|---|---|---|---|---|
+| classical | 0.956 | 14.11 | 7.23 | +0.33 [-0.19, +0.83] | +0.002 |
+| cnn (final E1 arm) | 0.954 | 13.43 | 7.01 | | |
+| cnn + quadratic | 0.951 | 13.67 | 7.28 | +0.57 [+0.36, +0.79] | -0.003 [-0.007, -0.000] |
+| cnn + temporal | 0.985 | 12.50 | 6.49 | -1.55 [-2.40, -0.66] | +0.031 [+0.024, +0.038] |
+| cnn + quadratic + temporal | 0.985 | 12.60 | 6.49 | -1.66 [-2.64, -0.75] | +0.031 |
+| classical + temporal | 0.985 | 12.22 | 6.48 | -1.71 [-2.73, -0.82] | +0.030 |
+
+The CNN's contribution under temporal smoothing (cnn + temporal minus classical + temporal) is -0.17 px [-0.78, +0.70], not significant.
+Of the 57 wrong-boundary test images (valid in the cnn arm with MAE > 100 px), temporal smoothing fixes 21 (MAE <= 30 px) and improves 5.
+Quadratic alone fixes none. The lane-change re-acquire rule never fired on TuSimple; recovery came from dropping a side after 5 misses (about 11% of clips).
+Runtime on the M3: cnn 41 ms per frame; cnn + temporal 0.83 s per clip (20 frames, 42 ms per frame); classical + temporal 0.39 s per clip.
+Negative result: the quadratic model is worse on val and on test. With a looser cap the far-field fit overshoots.
+Choice of final lane arm (made on val, not test): cnn + temporal, line model. It is the val winner among the line-model arms (val MAE 11.50 vs 12.77 classical + temporal).
+On test, classical + temporal is numerically slightly better, and the gap is not significant. The report should say plainly that once smoothing is on, the CNN's benefit is not shown.
+
+### E6: confidence calibration of the object CNN (`runs/E6/metrics.md`, 3 seeds, T fitted on val only)
+
+| Arm (BDD100K test crops) | Accuracy | Macro-F1 | ECE (15 bins) | NLL | Brier | Mean confidence |
+|---|---|---|---|---|---|---|
+| baseline | 0.886 +- 0.005 | 0.779 +- 0.012 | 0.026 +- 0.011 | 0.345 | 0.170 | 0.910 |
+| + E5 logit bias | 0.909 +- 0.006 | 0.830 +- 0.005 | 0.019 +- 0.006 | 0.274 | 0.136 | 0.927 |
+| + bias + temperature (T = 1.33 +- 0.11) | 0.909 +- 0.006 | 0.830 +- 0.005 | 0.013 +- 0.001 | 0.264 | 0.136 | 0.898 |
+
+Temperature scaling does not change labels, only the scores. The model with the bias alone is overconfident (0.927 confidence at 0.909 accuracy); after T it is slightly underconfident (0.898).
+The GUI and `main.py predict` now show the calibrated score. It is fitted in-domain (BDD100K val), so on TuSimple or phone photos it is not guaranteed.
+MCE is noisy (sparse low-confidence bins) and is not used for any claim. No significance test on the ECE change (n = 3 seeds); the seed spread is reported instead.
+
+## Phase 3 features (2026-11-26)
+
+### E7: lane-departure warning (`runs/E7/metrics.md`, TuSimple test frame 20, tuned on val)
+Offset = camera column 640 minus the ego-lane centre at image row 710; metres from 3.7 m / calibrated lane width (3.68 mm per px).
+Assumptions: camera on the vehicle centre line (train labels put it about 0.1 to 0.2 m left of the lane centre; GT and predictions share this reference), 3.7 m lane.
+GT offsets come from the frame-20 labels; 1,604 of 2,708 needed a short extrapolation to row 710 (lowest 5 labeled points, only within 160 rows).
+Val-tuned: threshold 0.5 m, hysteresis k = 3 (single frame) and 2 (temporal). Disclosure: the "at most 25% of val frames warned" eligibility cap was added after seeing the first val grid (test untouched); without it 0.3 m won and warned on 48% of val frames.
+
+| Arm (2,708 test frames, 665 GT warnings) | Offset MAE (m) | Accuracy | Warning F1 [95% CI] |
+|---|---|---|---|
+| cnn, single frame | 0.070 | 0.936 | 0.864 [0.843, 0.884] |
+| cnn + hysteresis | 0.070 | 0.944 | 0.878 [0.858, 0.897] |
+| cnn + temporal lanes + hysteresis | 0.057 | 0.945 | 0.882 [0.862, 0.899] |
+
+Temporal minus single frame: offset MAE -0.013 m [-0.020, -0.007], significant; F1 +0.018 [-0.003, +0.038] and accuracy McNemar p = 0.077, not significant.
+On the 29 lane-crossing frames the tracker is worse (decision accuracy 0.66 vs 0.83): the Kalman gate holds the old lane during a change. Reported as a subset, not dropped.
+Limitation: only frame 20 is labeled, so the k-frame hysteresis is scored against an instantaneous GT; almost all large GT offsets are on extrapolated frames.
+
+### Video mode with tracking (`rsa/video.py`, `rsa/tracking.py`, `main.py video`)
+SORT-style tracker written by us (constant-velocity Kalman on box centre and size, IoU + Hungarian, max_age 10, min_hits 2); a track's label is the argmax of its mean calibrated probabilities.
+No ground-truth tracks exist in our data, so MOTA and ID switches are not measured. Proxy on 28 rule-chosen test clips (every 100th, 560 frames): 318 tracks with at least 2 observations, median span 15 frames;
+label flips between consecutive observations 6.1% raw vs 1.0% after averaging (per-track difference -0.056 [-0.078, -0.040]).
+Runtime on the M3: 461 ms per frame with proposals every frame, 115 ms (8.7 fps) every 5 frames (default), 73 ms every 10. The COCO detector (proposer only) is about 408 ms per call.
+
+### E8: monocular distance (`runs/E8/metrics.md`), no ground-truth depth
+Two estimators: ground plane (box bottom through the calibrated homography, top-view px to metres) and size prior (f * H_class / h_px).
+Scales measured on TuSimple train: lateral 10.2 mm/px from the 3.7 m lane, longitudinal 14.8 mm/px from the dash period (823 px [816, 829], assumed 12.19 m = 10 ft dash + 30 ft gap).
+Derived camera (same assumptions, not measured): f = 1961 px, height 1.74 m, pitch 3.9 deg down, horizon at y = 227.
+A homography alone does not fix f; with metric scales one equation links f and the longitudinal scale, so f is only as good as the 12.19 m assumption.
+
+| Check | Result |
+|---|---|
+| Synthetic camera, exact formulas | recovered exactly (no pitch), within 2% at 5 deg pitch |
+| Dash period on held-out drives | val 11.92 m [11.70, 12.13], test 12.81 m [12.68, 12.95] vs assumed 12.19: expect about 5% scale error between drives |
+| Size prior vs ground plane, car + bus, 177 pseudo-labeled test boxes | median relative difference +0.14 [0.09, 0.17]; +0.07 to +0.08 under 40 m, +0.32 at 40 to 80 m |
+
+The two estimators share f, so their agreement tests the class heights against the camera height, not the dash-period assumption.
+Far-field disagreement is consistent with non-flat road and 1 px box error (about 1.2 m at 40 to 80 m).
+On other cameras (phone photos) the TuSimple calibration does not apply: the GUI shows distances only for the TuSimple camera and marks them otherwise.
+
+### E9: Grad-CAM faithfulness (`runs/E9/metrics.md`; written by us with hooks, layer chosen on val)
+Layer: ObjectCNN block-3 ReLU (16x16), LaneCNN last-block ReLU (8x8); the last ObjectCNN block (8x8) is too coarse on 64 px crops.
+Deletion/insertion curves (Petsiuk et al. 2018), 500 class-stratified BDD test crops, deployed seed-0 object CNN with its GUI bias and temperature; per-crop paired BCa CIs.
+
+| Grad-CAM minus baseline | Deletion to black (lower better) | Insertion (higher better) | Deletion to blur (lower better) |
+|---|---|---|---|
+| vs centre Gaussian (honest baseline: crops are object-centred) | -0.080 [-0.096, -0.065] | +0.051 [+0.040, +0.062] | -0.020 [-0.033, -0.009] |
+| vs random map | +0.045 [+0.013, +0.077] (random wins) | +0.192 [+0.174, +0.211] | +0.004 [-0.015, +0.022] (tie) |
+
+Grad-CAM beats the centre map on all three measures, also on seeds 1 and 2. Black deletion rewards scattered black holes (out of distribution), so random maps win it; read insertion alongside it.
+The blur-deletion variant was added after a 40-crop smoke run and is secondary. Lane CNN: Grad-CAM beats centre on deletion -0.168 [-0.209, -0.125] and insertion +0.043 [+0.034, +0.055].
+Sanity check (Adebayo et al. 2018, randomized weights): object CNN passes (Spearman rho -0.02 [-0.03, 0.00]); lane CNN only partly (rho 0.25 [0.22, 0.28]): a random conv net still responds to bright paint edges.
+Panels (`runs/E9/panels/`): correct cars light up roof line, bumper and tail lights; failures show a "bright blob means car" shortcut at night, and the letterbox bar edge (box aspect) is used as a cue.

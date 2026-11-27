@@ -8,10 +8,8 @@ paths:
   tusimple_root: data/tusimple
   tusimple_train_labels: [label_data_0313.json, label_data_0531.json, label_data_0601.json]
   tusimple_test_labels: [test_label.json]
-  bdd_root: data/bdd100k
   bdd_images: data/bdd100k/images/100k
   bdd_labels: {train: data/bdd100k/labels/det_20/det_train.json, val: data/bdd100k/labels/det_20/det_val.json}
-  culane_root: data/culane
   refs: annotations/ref_signs   # 5 public-domain MUTCD sign artworks from Wikimedia Commons (see SOURCES.csv)
   tusimple_boxes: annotations/tusimple_boxes.csv
   sign_corners: annotations/sign_corners.json
@@ -19,7 +17,7 @@ paths:
   splits: splits
   runs: runs
   lane_weights: runs/lane_cnn_s0/best.pt
-  object_weights: runs/object_cnn_aug_s0/best.pt
+  object_weights: runs/object_cnn_noaug_s0/best.pt   # E3: no-aug >= aug; E5: + val-tuned logit bias (bias.json)
 camera: configs/camera_tusimple.yaml
 eval_rows: [430, 470, 510, 550, 590, 630, 670, 710]
 
@@ -38,6 +36,8 @@ lane:
   edge_dilate: 15       # dilate edge map so marking interiors survive the AND with color (5 lost the interior of ~20 px wide near-field paint)
   patch_filter: false   # fixed (not part of this experiment)
   patch: {size: 32, stride: 16, min_candidates: 20, threshold: 0.95, keep_unscored: true}  # keep_unscored: pixels in no scored cell are kept, so an all-ones scorer is an exact identity
+  patch_filter_mode: hard  # hard: keep pixel iff max covering-cell P(lane) > patch.threshold | soft: P(lane)**gamma is evidence weight (lanes.soft_weights)
+  soft: {unscored_weight: 1.0, min_weight: 0.0, gamma: 2}  # soft mode only; tuned on TuSimple val (main.py tune, step 3, 2026-11-26)
   fit:
     hist_frac: 0.5      # bottom fraction of the top view used for the column histogram
     peak_distance: 150  # min lane spacing in top-view px (find_peaks distance)
@@ -49,6 +49,10 @@ lane:
     max_trials: 200
     min_inliers: 100         # tuned on TuSimple val (full set, with expected_x prior, 2026-11-26)
     min_ratio: 0.3
+    model: line              # line: x = a*y + b | quadratic: x = a*y^2 + b*y + c (top view); E1b arms switch it
+    quad_max_abs_a: 7.5e-05  # quadratic only: |a| cap (bend over the 720-row top view = |a|*720^2/4 ~ 10 px), else line fallback; tuned on val (runs/E1b/tuned.yaml)
+    quad_min_span: 0.3       # quadratic only: inlier rows must span >= this fraction of the top-view height, else line fallback; tuned on val
+  temporal: {q: 4.0, r: 16.0, gate_px: 20.0, reacq_k: 3, reacq_tol: 0.25, max_miss: 5}  # temporal lane arms only (lanes.sequence_step: E1b, E7, video); Kalman noise px^2, bottom-x gate px; q, gate_px, reacq_k tuned on val
 
 patches:                # lane patch export (data.lane_patches)
   label_thickness: 10

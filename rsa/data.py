@@ -30,6 +30,7 @@ from sklearn.model_selection import GroupShuffleSplit
 log = logging.getLogger(__name__)
 
 TUSIMPLE_ABSENT = -2          # TuSimple writes x = -2 where a lane is not visible on that row
+CLIP_FRAMES = 20              # TuSimple: 20 frames per clip at 20 fps, only frame 20 is labeled
 SPLIT_NAMES = ('train', 'val', 'test')
 TAGS = ('easy', 'shadow', 'night', 'faded', 'occluded')
 
@@ -98,6 +99,13 @@ def read_tusimple(root: str, label_files: list[str]) -> pd.DataFrame:
     df.attrs['n_bad_lines'] = n_bad
     df.attrs['missing_label_files'] = missing
     return df
+
+
+def clip_frame_paths(path: str, n: int = CLIP_FRAMES) -> list[str]:
+    """Frames 1..n of the clip that holds the labeled frame `path` (clips/<date>/<clip>/20.jpg), in time order.
+    Works for absolute paths and for image ids relative to the TuSimple root."""
+    d = os.path.dirname(path)
+    return [os.path.join(d, f'{k}.jpg') for k in range(1, n + 1)]
 
 
 def _valid_runs(xs: np.ndarray) -> list[np.ndarray]:

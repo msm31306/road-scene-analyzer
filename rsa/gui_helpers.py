@@ -337,7 +337,7 @@ def boxes_from_clicks(clicks, min_side=4.0):
     return boxes, pending
 
 
-def score_map_image(score_map, shape_hw=None):
+def score_map_image(score_map):
     """Color image of a patch score map (TOP frame): JET over [0, 1], dark gray where no cell was scored."""
     s = np.asarray(score_map, np.float32)
     covered = np.isfinite(s)

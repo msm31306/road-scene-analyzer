@@ -1,6 +1,7 @@
-"""Road Scene Analyzer command line: prep, train, tune, exp-preproc, predict, evaluate, exp, pick-points, demo.
+"""Road Scene Analyzer command line: prep, train, tune, exp-preproc, predict, evaluate, video, exp, pick-points, demo.
 
-Thin argparse layer. Experiment logic lives in run_e1 .. run_e4 below; the per-image work is
+Thin argparse layer. Runners for E1, E1b, E2 to E6 live below (E7 to E9 in rsa.ldw, rsa.distance,
+rsa.gradcam); the per-image work is
 in rsa.pipeline. Every number an experiment reports is written to runs/<name>/metrics.json and
 metrics.md, so each table in the report traces back to one config file and one run folder.
 
@@ -16,10 +17,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import copy
 import glob
 import logging
 import os
+import time
 
 import cv2
 import numpy as np
@@ -27,6 +28,7 @@ import pandas as pd
 import yaml
 
 from rsa import pipeline
+from rsa.pipeline import cfg_get, cfg_set
 
 log = logging.getLogger('rsa')
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.bmp')
@@ -66,7 +68,14 @@ def run_name(tcfg: dict) -> str:
     if tcfg['model'] == 'lane_cnn':
         return f"lane_cnn_s{tcfg.get('seed', 0)}"
     aug = 'aug' if tcfg.get('augment', False) else 'noaug'
-    return f"{tcfg['model']}_{aug}_s{tcfg.get('seed', 0)}"
+    # E5 loss/sampler options add a tag only when they differ from the E2/E3 defaults, so the
+    # default runs keep their old folder names (and are reused, never retrained).
+    opts = [f"focal{tcfg.get('focal_gamma', 2.0):g}" if tcfg.get('loss', 'ce') == 'focal' else '',
+            {'inverse': '', 'sqrt_inverse': 'wsqrt', 'none': 'wnone'}[tcfg.get('class_weights', 'inverse')],
+            'balanced' if tcfg.get('sampler', 'shuffle') == 'balanced' else '',
+            f"ls{tcfg['label_smoothing']:g}" if float(tcfg.get('label_smoothing', 0.0)) else '']
+    tag = ''.join(f'_{o}' for o in opts if o)
+    return f"{tcfg['model']}_{aug}{tag}_s{tcfg.get('seed', 0)}"
 
 
 def train_if_missing(tcfg: dict, cfg: dict, run_dir: str) -> str:
@@ -125,7 +134,10 @@ def build_seams(cfg, lane_weights=None, object_weights=None, object_model=None, 
                              'train them, pass --lane-weights, or use --stub')
     if obj_w and os.path.exists(obj_w):
         from rsa import models
-        classify = models.make_crop_classifier(obj_w, models.get_device(cfg.get('device', 'auto')), object_model)
+        # 'auto': use the val-tuned per-class logit bias (bias.json next to the weights) when present (E5),
+        # and the val-fitted temperature (temperature.json, E6) so scores are calibrated probabilities.
+        classify = models.make_crop_classifier(obj_w, models.get_device(cfg.get('device', 'auto')), object_model,
+                                               logit_bias='auto', temperature='auto')
     elif allow_stub:
         log.warning('object weights %s not found: using the constant dummy classifier', obj_w)
         classify = pipeline.dummy_crop_classifier
@@ -143,20 +155,6 @@ def load_refs(cfg: dict, ref_dir: str | None):
     sc = cfg['sign']
     kw = {'max_side': sc['max_ref_side']} if 'max_ref_side' in sc else {}
     return signs.load_references(ref_dir, sc.get('nfeatures', 2000), **kw)
-
-
-def write_metrics(run_dir: str, metrics: dict, sections: list[tuple[str, pd.DataFrame | str]]) -> None:
-    """Write metrics.json (strict JSON) and metrics.md (one titled table or text per section)."""
-    from rsa import evaluate
-    os.makedirs(run_dir, exist_ok=True)
-    evaluate.dump_json(metrics, os.path.join(run_dir, 'metrics.json'))
-    parts = [f"# {metrics.get('name', '')} metrics\n", f"hardware: {metrics.get('hardware', '')}\n"]
-    for title, body in sections:
-        text = evaluate.write_markdown_table(body) if isinstance(body, pd.DataFrame) else str(body)
-        parts.append(f'## {title}\n\n{text}\n')
-    with open(os.path.join(run_dir, 'metrics.md'), 'w') as f:
-        f.write('\n'.join(parts))
-    log.info('wrote %s/metrics.json and metrics.md', run_dir)
 
 
 def pm(s: dict, fmt='.3f') -> str:
@@ -243,24 +241,54 @@ def cmd_evaluate(args):
                n_failed_or_missing=int((y_pred[keep] < 0).sum()), hardware=evaluate.hardware_string())
     out_dir = os.path.dirname(os.path.abspath(args.pred))
     evaluate.save_confusion(met['confusion'], classes, os.path.join(out_dir, 'confusion.png'))
-    write_metrics(out_dir, met, [('Classification', pd.DataFrame([{k: met[k] for k in ('n', 'accuracy', 'macro_f1')}]))])
+    evaluate.write_metrics(out_dir, met, [('Classification', pd.DataFrame([{k: met[k] for k in ('n', 'accuracy', 'macro_f1')}]))])
 
 
 def cmd_exp(args):
     """Run one experiment end to end, dispatching on cfg['name']."""
     cfg = pipeline.load_config(args.config)
-    runners = {'E1': run_e1, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4}
+    runners = {'E1': run_e1, 'E1b': run_e1b, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4, 'E5': run_e5, 'E6': run_e6}
+    if cfg.get('name') in ('E7', 'E8', 'E9'):  # phase 3 modules, imported lazily
+        from rsa import distance, ldw
+        runners.update({'E7': ldw.run_e7, 'E8': distance.run_e8})
+        if cfg['name'] == 'E9':
+            from rsa import gradcam
+            runners['E9'] = gradcam.run_e9
     if cfg.get('name') not in runners:
         raise SystemExit(f"cfg name {cfg.get('name')!r} is not one of {sorted(runners)}")
-    if cfg['name'] == 'E1':
-        run_e1(cfg, allow_untuned=args.allow_untuned)
+    if cfg['name'] in ('E1', 'E1b'):
+        runners[cfg['name']](cfg, allow_untuned=args.allow_untuned)
     else:
         runners[cfg['name']](cfg)
 
 
+def cmd_video(args):
+    """Video file or frame folder -> annotated mp4 with lanes, tracked objects and the lane-departure readout."""
+    from rsa import video
+    cfg = pipeline.load_config(args.config)
+    summary = video.run_video(cfg, args.src, args.out, propose_every=args.every, max_frames=args.max_frames,
+                              proposer=args.proposer)
+    print(json.dumps({k: summary[k] for k in ('out_path', 'tracks_csv', 'frames_csv', 'ms_per_frame') if k in summary},
+                     indent=1))
+
+
+def cmd_video_stats(args):
+    """Reproduce the reported video numbers: proxy tracking stats (28 rule-chosen test clips) and the runtime table."""
+    from rsa import video
+    cfg = pipeline.load_config(args.config)
+    print(json.dumps(video.run_proxy(cfg, propose_every=1, write_video=False), indent=1, default=str)[:2000])
+    print(video.benchmark(cfg))
+
+
 def cmd_tune(args):
-    """Tune lane thresholds on the validation split; writes runs/<name>/tuned.yaml."""
-    run_tune(pipeline.load_config(args.config))
+    """Tune lane thresholds on the validation split; writes runs/<name>/tuned.yaml.
+    --steps 45 tunes only the E1b knobs (quadratic guards, temporal filter) on top of the config's values."""
+    cfg = pipeline.load_config(args.config)
+    steps = getattr(args, 'steps', '123') or '123'
+    if set(steps) <= set('45'):
+        run_tune_e1b(cfg)
+    else:
+        run_tune(cfg)
 
 
 def cmd_preproc(args):
@@ -371,6 +399,29 @@ def warped_label(cfg, cam, H_road, row, img) -> np.ndarray:
     return lanes.to_topview(img, label, H_road, cam['topview_wh'])[1]
 
 
+def lane_tags(cfg: dict, gts: dict) -> dict:
+    """{image_id: difficulty tag or None}; tags are computed once by `prep` (heuristic or manual override)."""
+    tag_csv = os.path.join(cfg['paths']['cache'], 'tusimple_tags.csv')
+    tag_map = dict(pd.read_csv(tag_csv, dtype=str)[['image_id', 'tag']].values) if os.path.exists(tag_csv) else {}
+    if not tag_map:
+        log.warning('no %s: per-tag rows will be "untagged"', tag_csv)
+    return {i: tag_map.get(i) for i in gts}
+
+
+def paired_per_image(tables: dict, names: list[str], pairs: list) -> pd.DataFrame:
+    """One row per image: pred_present / mae / valid / mae_penalized per arm (suffix _<arm>) and
+    mae_diff_<b>_vs_<a> for every pair (nan unless the image is valid in both arms). E1 and E1b."""
+    arm_cols = ['pred_present', 'mae', 'valid', 'mae_penalized']
+    per_img = tables[names[0]].rename(columns={k: f'{k}_{names[0]}' for k in arm_cols})
+    for n in names[1:]:
+        per_img = per_img.merge(tables[n][['image_id'] + arm_cols].rename(columns={k: f'{k}_{n}' for k in arm_cols}),
+                                on='image_id')
+    for a, b in pairs:
+        both = per_img[f'valid_{a}'].astype(bool) & per_img[f'valid_{b}'].astype(bool)
+        per_img[f'mae_diff_{b}_vs_{a}'] = np.where(both, per_img[f'mae_{b}'] - per_img[f'mae_{a}'], np.nan)
+    return per_img
+
+
 def arm_summary(preds: dict, gts: dict) -> dict:
     """evaluate.lane_summary for one arm (gt-driven: missing predictions count as invalid)."""
     from rsa import evaluate
@@ -417,27 +468,6 @@ def check_tuned(cfg: dict, allow_untuned: bool) -> str:
     return f'UNTUNED: {problem}'
 
 
-def cfg_get(cfg: dict, dotted: str):
-    """cfg value at a dotted key such as 'lane.fit.min_inliers' (None if absent)."""
-    d = cfg
-    for k in dotted.split('.'):
-        if not isinstance(d, dict) or k not in d:
-            return None
-        d = d[k]
-    return d
-
-
-def cfg_set(cfg: dict, dotted: str, value) -> dict:
-    """Deep copy of cfg with one dotted key replaced (arms and grids change exactly one key)."""
-    c = copy.deepcopy(cfg)
-    d = c
-    keys = dotted.split('.')
-    for k in keys[:-1]:
-        d = d.setdefault(k, {})
-    d[keys[-1]] = value
-    return c
-
-
 def lane_scorer(cfg: dict):
     """Patch scorer from paths.lane_weights, training the lane CNN first if it is missing."""
     from rsa import models
@@ -452,7 +482,10 @@ def lane_scorer(cfg: dict):
 
 # Grids used when the config has no `tune:` block. Default values come first so ties keep them.
 DEFAULT_TUNE = {'residual_threshold': [8.0, 4.0, 12.0], 'min_inliers': [50, 30, 100],
-                'patch_threshold': [0.5, 0.3, 0.4, 0.6, 0.7, 0.8], 'valid_tol': 0.02}
+                'patch_threshold': [0.5, 0.3, 0.4, 0.6, 0.7, 0.8], 'valid_tol': 0.02,
+                # soft CNN arm (lane.soft.*); kept here, not in the configs' tune block, so the
+                # config key-parity test does not force these grids into every config.
+                'soft_unscored_weight': [0.5, 0.25, 1.0], 'soft_min_weight': [0.1, 0.0, 0.3], 'soft_gamma': [1, 2]}
 
 
 def run_tune(cfg: dict) -> dict:
@@ -461,12 +494,14 @@ def run_tune(cfg: dict) -> dict:
     Step 1, classical arm: grid over lane.fit.residual_threshold x lane.fit.min_inliers. These are
     shared by both E1 arms, so they are fixed first on the classical arm.
     Step 2, CNN arm: grid over lane.patch.threshold with the step-1 fit values.
+    Step 3, soft CNN arm: grid over lane.soft.unscored_weight x min_weight x gamma with the step-1
+    fit values (the CNN score map is computed once per image and shared by all soft settings).
     Rule: see pick_best. Writes runs/<name>/tuned.yaml and prints lines to paste into configs.
     """
     from rsa import lanes
     tc = {**DEFAULT_TUNE, **(cfg.get('tune') or {})}
     out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
-    cam = lanes.load_camera(cfg['camera'])
+    cam = load_camera(cfg)
     H_road, H_inv = lanes.road_homography(cam)
     wh, rows_y = cam['topview_wh'], cfg['eval_rows']
     df, gts = lane_split(cfg, 'val')
@@ -506,25 +541,133 @@ def run_tune(cfg: dict) -> dict:
     best2 = pick_best(rows2, tc['valid_tol'])
     ref = {'setting': 'classical (reference)', 'patch_threshold': None, **arm_summary(preds2['classical'], gts)}
 
+    # Step 3: soft arm knobs, fit values from step 1 (classical and tuned hard arm for reference).
+    def prepare_scores(row, img):
+        st = prepare(row, img)
+        st['score_map'], _ = lanes.patch_scores(st['top_img'], st['top_mask'], scorer, cfg_fit)
+        return st
+
+    def soft_arm(c):
+        def fn(state):
+            w = lanes.weights_from_scores(state['score_map'], state['top_mask'], c)
+            ln, _, _ = lanes.fit(state['top_mask'], c, weights=w)
+            return {'x_at_rows': lanes.to_image(ln, H_inv, wh, rows_y)}
+        return fn
+
+    grid3 = [(u, m, g) for u in tc['soft_unscored_weight'] for m in tc['soft_min_weight'] for g in tc['soft_gamma']]
+    cfgs3 = {}
+    for u, m, g in grid3:
+        c = cfg_set(cfg_fit, 'lane.soft', {'unscored_weight': u, 'min_weight': m, 'gamma': g})
+        cfgs3[f'u{u}_m{m}_g{g}'] = cfg_set(cfg_set(c, 'lane.patch_filter', True), 'lane.patch_filter_mode', 'soft')
+    cfg_hard = cfg_set(cfg_fit, 'lane.patch.threshold', best2['patch_threshold'])
+    arms3 = ([('classical', fit_arm(cfg_fit)), ('cnn_hard', fit_arm(cfg_hard, scorer))]
+             + [(n, soft_arm(c)) for n, c in cfgs3.items()])
+    preds3, _, _ = lane_pass(df, prepare_scores, arms3)
+    rows3 = [{'setting': n, 'unscored_weight': u, 'min_weight': m, 'gamma': g, **arm_summary(preds3[n], gts)}
+             for n, (u, m, g) in zip(cfgs3, grid3)]
+    best3 = pick_best(rows3, tc['valid_tol'])
+    refs3 = [{'setting': f'{n} (reference)', **arm_summary(preds3[n], gts)} for n in ('classical', 'cnn_hard')]
+
     values = {'lane.fit.residual_threshold': best1['residual_threshold'],
               'lane.fit.min_inliers': best1['min_inliers'],
-              'lane.patch.threshold': best2['patch_threshold']}
+              'lane.patch.threshold': best2['patch_threshold'],
+              'lane.soft.unscored_weight': best3['unscored_weight'],
+              'lane.soft.min_weight': best3['min_weight'],
+              'lane.soft.gamma': best3['gamma']}
     rule = (f"lowest mae_valid among settings with valid_fraction >= best - {tc['valid_tol']}; "
             'ties keep the earlier grid entry')
     os.makedirs(out_dir, exist_ok=True)
     with open(tuned_path(cfg), 'w') as f:
         yaml.safe_dump({'values': values, 'rule': rule, 'split': 'tusimple val', 'n_images': len(df),
                         'lane_weights': lane_w}, f, sort_keys=False)
-    t1, t2 = pd.DataFrame(rows1), pd.DataFrame(rows2 + [ref])
+    t1, t2, t3 = pd.DataFrame(rows1), pd.DataFrame(rows2 + [ref]), pd.DataFrame(rows3 + refs3)
     t1.to_csv(os.path.join(out_dir, 'tune_fit.csv'), index=False)
     t2.to_csv(os.path.join(out_dir, 'tune_patch_threshold.csv'), index=False)
+    t3.to_csv(os.path.join(out_dir, 'tune_soft.csv'), index=False)
     cols = ['setting', 'n_with_gt', 'valid_fraction', 'mae_valid', 'mae_penalized']
     print(t1[cols].to_string(index=False), '\n')
     print(t2[cols].to_string(index=False), '\n')
+    print(t3[cols].to_string(index=False), '\n')
     print(f'rule: {rule}\nwrote {tuned_path(cfg)}\nPaste into configs (E1..E4, demo):')
     print(f"  lane.fit:   residual_threshold: {values['lane.fit.residual_threshold']}")
     print(f"  lane.fit:   min_inliers: {values['lane.fit.min_inliers']}")
     print(f"  lane.patch: threshold: {values['lane.patch.threshold']}")
+    print(f"  lane.soft:  {{unscored_weight: {values['lane.soft.unscored_weight']}, "
+          f"min_weight: {values['lane.soft.min_weight']}, gamma: {values['lane.soft.gamma']}}}")
+    return values
+
+
+# E1b grids (main.py tune <cfg> --steps 45). Kept here, not in the configs' tune block, for the same
+# key-parity reason as the soft grids. Defaults first, so ties keep them.
+#   quad_max_abs_a: |a| cap; bend over the 720-row top view = |a| * 720**2 / 4 = 39, 10, 19, 78, 156 px.
+#   temporal_q: process noise (px^2) with r = lane.temporal.r fixed; q/r sets the steady Kalman gain
+#     (q = r: K ~ 0.62; q = 1e6: K ~ 1, i.e. no smoothing, only the tracked prior and the gate).
+#   temporal_gate_px: 1e9 = no gate.
+E1B_TUNE = {'quad_max_abs_a': [3.0e-4, 7.5e-5, 1.5e-4, 6.0e-4, 1.2e-3], 'quad_min_span': [0.5, 0.3, 0.7],
+            # q and gate extended once (1, 0.25 and 20, 15) after the first val run put the optimum on the
+            # grid edge (q 4, gate 30); still validation only.
+            'temporal_q': [16.0, 4.0, 64.0, 1.0e6, 1.0, 0.25], 'temporal_gate_px': [60.0, 30.0, 100.0, 1.0e9, 20.0, 15.0],
+            'temporal_reacq_k': [3, 5]}
+
+
+def run_tune_e1b(cfg: dict) -> dict:
+    """Tune the E1b knobs on the TuSimple VAL split (never test), with the same pick_best rule as run_tune.
+
+    Step 4, quadratic model (single frame, hard-CNN evidence): lane.fit.quad_max_abs_a x quad_min_span.
+    Step 5, temporal filter (hard-CNN evidence, line model): lane.temporal.q x gate_px x reacq_k
+    (r, reacq_tol and max_miss stay at their config values). The cnn_quad_temporal arm reuses both results
+    (not tuned jointly). The fit / patch / soft values (steps 1-3) are taken from the config as they are
+    (tuned before in runs/E1/tuned.yaml) and copied into runs/<name>/tuned.yaml so check_tuned sees all keys.
+    All arms run in one clip_pass, so candidates and CNN scores are computed once per frame.
+    """
+    from rsa import lanes
+    g = E1B_TUNE
+    tc = {**DEFAULT_TUNE, **(cfg.get('tune') or {})}
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
+    cam = load_camera(cfg)
+    df, gts = lane_split(cfg, 'val')
+    scorer, lane_w = lane_scorer(cfg)
+    hard = cfg_set(cfg_set(cfg, 'lane.patch_filter', True), 'lane.patch_filter_mode', 'hard')
+    arms = [{'name': 'classical', 'cfg': cfg_set(cfg, 'lane.patch_filter', False), 'cnn': False, 'temporal': False},
+            {'name': 'cnn', 'cfg': hard, 'cnn': True, 'temporal': False}]
+    grid4 = [(a, s) for a in g['quad_max_abs_a'] for s in g['quad_min_span']]
+    for a, s in grid4:
+        c = cfg_set(cfg_set(cfg_set(hard, 'lane.fit.model', 'quadratic'), 'lane.fit.quad_max_abs_a', a),
+                    'lane.fit.quad_min_span', s)
+        arms.append({'name': f'quad_a{a:g}_s{s:g}', 'cfg': c, 'cnn': True, 'temporal': False})
+    grid5 = [(q, gp, k) for q in g['temporal_q'] for gp in g['temporal_gate_px'] for k in g['temporal_reacq_k']]
+    for q, gp, k in grid5:
+        c = cfg_set(cfg_set(cfg_set(hard, 'lane.temporal.q', q), 'lane.temporal.gate_px', gp), 'lane.temporal.reacq_k', k)
+        arms.append({'name': f'temp_q{q:g}_g{gp:g}_k{k}', 'cfg': c, 'cnn': True, 'temporal': True})
+    preds, _, _, _ = clip_pass(df, cfg, cam, arms, scorer)
+    refs = [{'setting': f'{n} (reference)', **arm_summary(preds[n], gts)} for n in ('classical', 'cnn')]
+    rows4 = [{'setting': f'quad_a{a:g}_s{s:g}', 'quad_max_abs_a': a, 'quad_min_span': s,
+              **arm_summary(preds[f'quad_a{a:g}_s{s:g}'], gts)} for a, s in grid4]
+    rows5 = [{'setting': f'temp_q{q:g}_g{gp:g}_k{k}', 'q': q, 'gate_px': gp, 'reacq_k': k,
+              **arm_summary(preds[f'temp_q{q:g}_g{gp:g}_k{k}'], gts)} for q, gp, k in grid5]
+    best4, best5 = pick_best(rows4, tc['valid_tol']), pick_best(rows5, tc['valid_tol'])
+    values = {k: cfg_get(cfg, k) for k in ('lane.fit.residual_threshold', 'lane.fit.min_inliers', 'lane.patch.threshold',
+                                           'lane.soft.unscored_weight', 'lane.soft.min_weight', 'lane.soft.gamma')}
+    values.update({'lane.fit.quad_max_abs_a': best4['quad_max_abs_a'], 'lane.fit.quad_min_span': best4['quad_min_span'],
+                   'lane.temporal.q': best5['q'], 'lane.temporal.gate_px': best5['gate_px'],
+                   'lane.temporal.reacq_k': best5['reacq_k']})
+    rule = (f"lowest mae_valid among settings with valid_fraction >= best - {tc['valid_tol']}; "
+            'ties keep the earlier grid entry')
+    os.makedirs(out_dir, exist_ok=True)
+    with open(tuned_path(cfg), 'w') as f:
+        yaml.safe_dump({'values': values, 'rule': rule, 'split': 'tusimple val', 'n_images': len(df),
+                        'steps': '4 (quadratic), 5 (temporal); steps 1-3 values copied from the config '
+                                 '(tuned in runs/E1/tuned.yaml)', 'lane_weights': lane_w}, f, sort_keys=False)
+    t4, t5 = pd.DataFrame(rows4 + refs), pd.DataFrame(rows5 + refs)
+    t4.to_csv(os.path.join(out_dir, 'tune_quadratic.csv'), index=False)
+    t5.to_csv(os.path.join(out_dir, 'tune_temporal.csv'), index=False)
+    cols = ['setting', 'n_with_gt', 'valid_fraction', 'mae_valid', 'median_mae_valid', 'mae_penalized']
+    print(t4[cols].to_string(index=False), '\n')
+    print(t5[cols].to_string(index=False), '\n')
+    print(f'rule: {rule}\nwrote {tuned_path(cfg)}\nPaste into configs (all):')
+    print(f"  lane.fit: quad_max_abs_a: {values['lane.fit.quad_max_abs_a']}, quad_min_span: {values['lane.fit.quad_min_span']}")
+    print(f"  lane.temporal: q: {values['lane.temporal.q']}, gate_px: {values['lane.temporal.gate_px']}, "
+          f"reacq_k: {values['lane.temporal.reacq_k']}")
     return values
 
 
@@ -539,7 +682,7 @@ def run_preproc(cfg: dict) -> dict:
     pc = {'colors': ['gray', 'hsv'], 'filters': ['gaussian', 'bilateral'], 'tol_px': 5.0,
           **(cfg.get('preproc') or {})}
     out_dir = os.path.join(cfg['paths']['runs'], f"{cfg['name']}_preproc")
-    cam = lanes.load_camera(cfg['camera'])
+    cam = load_camera(cfg)
     H_road, H_inv = lanes.road_homography(cam)
     wh, th = cam['topview_wh'], cfg['lane']['tophat']
     df, gts = lane_split(cfg, 'val')
@@ -581,7 +724,7 @@ def run_preproc(cfg: dict) -> dict:
     metrics = {'name': f"{cfg['name']}_preproc", 'hardware': evaluate.hardware_string(), 'split': 'tusimple val',
                'tol_px': pc['tol_px'], 'settings': rows,
                'note': 'choose on validation; copy lane.color / lane.filter of the chosen row into the configs'}
-    write_metrics(out_dir, metrics, [('Preprocessing on validation (top view, pooled pixel counts)', table)])
+    evaluate.write_metrics(out_dir, metrics, [('Preprocessing on validation (top view, pooled pixel counts)', table)])
     print(table.to_string(index=False))
     return metrics
 
@@ -589,28 +732,26 @@ def run_preproc(cfg: dict) -> dict:
 # ---------------------------------------------------------------- experiments
 
 def run_e1(cfg: dict, allow_untuned: bool = False) -> dict:
-    """E1: classical vs CNN-filtered lane candidates, same RANSAC, on the fixed TuSimple test split.
+    """E1: classical vs CNN lane candidates (hard filter, soft weights), same RANSAC, TuSimple test.
 
-    Both arms run on the same image; per-image paired differences give the bootstrap CI.
-    Attribution per tag: share of false candidate pixels the filter removes (top view, label
-    warped with the same H_road), and the change in valid fraction. Refuses to run on test
-    unless the config holds the values tuned on validation (or allow_untuned).
+    Arms come from cfg['arms'] (default: classical, cnn); each arm sets only lane.patch_filter and
+    lane.patch_filter_mode (hard | soft). All arms run on the same image; per-image paired
+    differences give the bootstrap CIs for every pair of e1_pairs (each arm vs classical, soft vs hard).
+    Attribution per tag: share of false candidate pixels the CNN step removes (top view, label
+    warped with the same H_road; weighted mass for the soft arm), and the change in valid fraction.
+    Refuses to run on test unless the config holds the values tuned on validation (or allow_untuned).
     """
     from rsa import evaluate, lanes
     tuned = check_tuned(cfg, allow_untuned)
-    p, out_dir = cfg['paths'], os.path.join(cfg['paths']['runs'], cfg['name'])
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
     arms = cfg.get('arms') or [{'name': 'classical', 'patch_filter': False},
                                {'name': 'cnn', 'patch_filter': True}]
+    names = [a['name'] for a in arms]
     scorer, lane_w = lane_scorer(cfg)
-    cam = lanes.load_camera(cfg['camera'])
+    cam = load_camera(cfg)
     H_road, _ = lanes.road_homography(cam)
     df, gts = lane_split(cfg, 'test')
-    # Difficulty tags are computed once by `prep` (heuristic or manual override) and read here.
-    tag_csv = os.path.join(p['cache'], 'tusimple_tags.csv')
-    tag_map = dict(pd.read_csv(tag_csv, dtype=str)[['image_id', 'tag']].values) if os.path.exists(tag_csv) else {}
-    if not tag_map:
-        log.warning('no %s: per-tag rows will be "untagged"', tag_csv)
-    tags = {i: tag_map.get(i) for i in gts}
+    tags = lane_tags(cfg, gts)
 
     def prepare(row, img):
         return {'img': img, 'top_label': warped_label(cfg, cam, H_road, row, img)}
@@ -620,70 +761,340 @@ def run_e1(cfg: dict, allow_untuned: bool = False) -> dict:
             res = lanes.run_lanes(state['img'], cam, c, score_patches=sc)
             out = {'x_at_rows': res['x_at_rows'], 'timings_ms': res['timings_ms']}
             if sc is not None:
-                out['extra'] = evaluate.removed_candidate_shares(res['top_mask'], res['top_mask_filtered'],
-                                                                 state['top_label'])
+                if res.get('top_weights') is not None:
+                    out['extra'] = soft_removed_shares(res['top_mask'], res['top_weights'],
+                                                       float(c['lane']['soft']['min_weight']), state['top_label'])
+                else:
+                    out['extra'] = evaluate.removed_candidate_shares(res['top_mask'], res['top_mask_filtered'],
+                                                                     state['top_label'])
             return out
         return fn
 
-    arm_list = [(a['name'], arm_fn(cfg_set(cfg, 'lane.patch_filter', bool(a['patch_filter'])),
-                                   scorer if a['patch_filter'] else None)) for a in arms]
+    def arm_cfg(a):
+        c = cfg_set(cfg, 'lane.patch_filter', bool(a['patch_filter']))
+        return cfg_set(c, 'lane.patch_filter_mode', a.get('patch_filter_mode', 'hard'))
+
+    arm_list = [(a['name'], arm_fn(arm_cfg(a), scorer if a['patch_filter'] else None)) for a in arms]
     preds, timings, shares = lane_pass(df, prepare, arm_list)
-    na, nb = arm_list[0][0], arm_list[1][0]
-    tables = {n: evaluate.lane_eval_table(preds[n], gts, tags) for n in preds}
+    tables = {n: evaluate.lane_eval_table(preds[n], gts, tags) for n in names}
     bs = cfg['bootstrap']
-    paired = evaluate.lane_paired_comparison(tables[na], tables[nb], n_resamples=bs['n_resamples'],
-                                             seed=cfg.get('seed', 0), confidence=bs['confidence'])
-    per_img = tables[na].merge(tables[nb][['image_id', 'pred_present', 'mae', 'valid', 'mae_penalized']],
-                               on='image_id', suffixes=(f'_{na}', f'_{nb}'))
-    both = per_img[f'valid_{na}'].astype(bool) & per_img[f'valid_{nb}'].astype(bool)
-    per_img['mae_diff'] = np.where(both, per_img[f'mae_{nb}'] - per_img[f'mae_{na}'], np.nan)
+    pairs = e1_pairs(arms)
+    paired = {f'{b} - {a}': evaluate.lane_paired_comparison(tables[a], tables[b], n_resamples=bs['n_resamples'],
+                                                           seed=cfg.get('seed', 0), confidence=bs['confidence'])
+              for a, b in pairs}
+    per_img = paired_per_image(tables, names, pairs)
+    per_img['mae_diff'] = per_img[f'mae_diff_{pairs[0][1]}_vs_{pairs[0][0]}']   # first pair, for tools/make_examples.py
     sh = pd.DataFrame(shares)
-    if len(sh):
-        per_img = per_img.merge(sh[['image_id', 'n_false_cand', 'n_false_removed', 'n_true_cand',
-                                    'n_true_removed']], on='image_id', how='left')
+    share_arms = [n for n in names if len(sh) and n in set(sh['arm'])]
+    for n in share_arms:
+        s = sh[sh['arm'] == n][['image_id', *E1_COUNTS]].rename(columns={k: f'{k}_{n}' for k in E1_COUNTS})
+        per_img = per_img.merge(s, on='image_id', how='left')
     os.makedirs(out_dir, exist_ok=True)
     per_img.to_csv(os.path.join(out_dir, 'per_image.csv'), index=False)
 
-    tag_tab = per_tag_e1(per_img, na, nb)
+    tag_tab = per_tag_e1(per_img, names, pairs, share_arms)
     run_tabs = {n: evaluate.runtime_summary(timings[n]) for n in timings}
-    metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'arms': [na, nb],
+    metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'arms': names,
                'tuning': tuned, 'lane_weights': lane_w,
+               'lane_soft': cfg['lane'].get('soft'), 'pairs': [list(pr) for pr in pairs],
                'summary': {n: evaluate.lane_summary(tables[n]) for n in tables},
-               'paired_b_minus_a': paired, 'per_tag': tag_tab.to_dict('records'),
+               'paired_b_minus_a': paired[f'{pairs[0][1]} - {pairs[0][0]}'], 'paired': paired,
+               'per_tag': tag_tab.to_dict('records'),
                'runtime_ms': {n: t.to_dict('records') for n, t in run_tabs.items()}}
     summ = pd.DataFrame([{'arm': n, **{k: v for k, v in metrics['summary'][n].items()
                                        if k in ('n_with_gt', 'n_valid', 'valid_fraction', 'mae_valid',
                                                 'median_mae_valid', 'mae_penalized')}} for n in tables])
-    ci = pd.DataFrame([{'quantity': k, **{kk: paired[k][kk] for kk in ('mean', 'low', 'high', 'n')}}
-                       for k in ('mae_diff', 'valid_diff', 'mae_penalized_diff')])
-    write_metrics(out_dir, metrics, [
+    ci = pd.DataFrame([{'pair (b - a)': key, 'quantity': k, **{kk: pr[k][kk] for kk in ('mean', 'low', 'high', 'n')}}
+                       for key, pr in paired.items() for k in ('mae_diff', 'valid_diff', 'mae_penalized_diff')])
+    counts = pd.DataFrame([{'pair (b - a)': key, **pr['counts']} for key, pr in paired.items()])
+    acc_cols = ['tag', 'n'] + [c for c in tag_tab.columns if c.startswith(('mae_', 'valid_'))]
+    attr_cols = ['tag', 'n'] + [c for c in tag_tab.columns if c.startswith('share_')]
+    evaluate.write_metrics(out_dir, metrics, [
         ('Tuning status', tuned),
         ('Lane summary per arm (px, original image)', summ),
-        (f'Paired difference {nb} - {na} (95% bootstrap CI; negative MAE = CNN better)', ci),
-        ('Valid/invalid counts', pd.DataFrame([paired['counts']])),
-        ('Per tag', tag_tab)] + [(f'Runtime {n} (ms)', t) for n, t in run_tabs.items()])
+        ('Paired differences b - a (95% bootstrap CI; negative MAE = b better)', ci),
+        ('Valid/invalid counts (a = first arm of the pair)', counts),
+        ('Per tag: MAE (valid images of each arm), paired MAE diffs, valid fraction', tag_tab[acc_cols]),
+        ('Per tag: candidate attribution (pooled; soft arm = weighted mass 1 - w removed)', tag_tab[attr_cols])]
+        + [(f'Runtime {n} (ms)', t) for n, t in run_tabs.items()])
     return metrics
 
 
-def per_tag_e1(per_img: pd.DataFrame, na: str, nb: str) -> pd.DataFrame:
-    """Per-tag E1 table: MAE and valid fraction per arm, paired MAE diff, pooled false-removed share."""
+E1_COUNTS = ('n_false_cand', 'n_false_removed', 'n_true_cand', 'n_true_removed')
+
+
+def e1_pairs(arms: list) -> list[tuple[str, str]]:
+    """Paired comparisons (a, b), reported as b - a: every arm vs the first (classical), plus every
+    soft CNN arm vs every hard CNN arm (isolates hard threshold vs soft evidence)."""
+    names = [a['name'] for a in arms]
+    mode = {a['name']: (a.get('patch_filter_mode', 'hard') if a['patch_filter'] else None) for a in arms}
+    pairs = [(names[0], n) for n in names[1:]]
+    pairs += [(h, s) for h in names if mode[h] == 'hard' for s in names if mode[s] == 'soft' and (h, s) not in pairs]
+    return pairs
+
+
+def soft_removed_shares(top_mask, weights, min_weight, top_label, tol_px: float = 5.0) -> dict:
+    """E1 attribution for the SOFT arm, same counts as evaluate.removed_candidate_shares.
+
+    A soft arm removes no pixel outright, so 'removed' is weighted: each candidate contributes
+    1 - w_eff, with w_eff = w, or 0 if w < min_weight (those pixels never reach RANSAC).
+    n_false_removed / n_false_cand is then the share of false-candidate MASS removed.
+    True / false candidates: within tol_px of the warped label line or not (as the hard arm).
+    """
+    from rsa import evaluate
+    cls = top_mask > 0
+    near = evaluate._dist_to(top_label) <= tol_px
+    w = np.where(cls & (weights >= min_weight), weights, 0.0).astype(np.float64)
+    true_c, false_c = cls & near, cls & ~near
+    return {'n_true_cand': int(true_c.sum()), 'n_false_cand': int(false_c.sum()),
+            'n_true_removed': float((1.0 - w)[true_c].sum()), 'n_false_removed': float((1.0 - w)[false_c].sum())}
+
+
+def per_tag_e1(per_img: pd.DataFrame, names: list[str], pairs: list, share_arms: list[str]) -> pd.DataFrame:
+    """Per-tag E1 table: MAE and valid fraction per arm, paired MAE diffs, pooled removed shares
+    (columns suffixed with the CNN arm name; the soft arm's 'removed' counts are weighted)."""
     from rsa import evaluate
     d = per_img.copy()
-    for n in (na, nb):
+    for n in names:
         # Same definition as the per-arm summary (mae_valid): an arm's MAE averages only the images
         # that arm got valid, so the 'overall' row matches the summary table.
         d[f'mae_{n}'] = d[f'mae_{n}'].where(d[f'valid_{n}'].astype(bool))
         d[f'valid_{n}'] = d[f'valid_{n}'].astype(float)
-    cols = [f'mae_{na}', f'mae_{nb}', 'mae_diff', f'valid_{na}', f'valid_{nb}']
+    cols = ([f'mae_{n}' for n in names] + [f'mae_diff_{b}_vs_{a}' for a, b in pairs]
+            + [f'valid_{n}' for n in names])
     agg = {c: 'mean' for c in cols}
-    count_cols = [c for c in ('n_false_cand', 'n_false_removed', 'n_true_cand', 'n_true_removed') if c in d]
+    count_cols = [f'{k}_{n}' for n in share_arms for k in E1_COUNTS if f'{k}_{n}' in d]
     agg.update({c: 'sum' for c in count_cols})
     tab = evaluate.per_tag_table(d[d['has_gt'].astype(bool)], 'tag', cols + count_cols, agg=agg)
-    if 'n_false_cand' in tab:
-        # Pooled shares: sum counts per tag first, so tiny masks do not weigh like big ones.
-        tab['share_false_removed'] = tab['n_false_removed'] / tab['n_false_cand'].replace(0, np.nan)
-        tab['share_true_removed'] = tab['n_true_removed'] / tab['n_true_cand'].replace(0, np.nan)
+    for n in share_arms:
+        if f'n_false_cand_{n}' in tab:
+            # Pooled shares: sum counts per tag first, so tiny masks do not weigh like big ones.
+            tab[f'share_false_removed_{n}'] = tab[f'n_false_removed_{n}'] / tab[f'n_false_cand_{n}'].replace(0, np.nan)
+            tab[f'share_true_removed_{n}'] = tab[f'n_true_removed_{n}'] / tab[f'n_true_cand_{n}'].replace(0, np.nan)
     return tab
+
+
+# ---------------------------------------------------------------- E1b: curved lanes and temporal smoothing
+
+def e1b_arm_cfg(cfg: dict, arm: dict) -> dict:
+    """Config of one E1b arm: only lane.patch_filter, lane.patch_filter_mode and lane.fit.model change."""
+    c = cfg_set(cfg, 'lane.patch_filter', bool(arm['patch_filter']))
+    c = cfg_set(c, 'lane.patch_filter_mode', arm.get('patch_filter_mode', 'hard'))
+    return cfg_set(c, 'lane.fit.model', arm.get('model', 'line'))
+
+
+def e1b_arms(cfg: dict) -> list[dict]:
+    """cfg['arms'] as clip_pass arms: name, full arm config, cnn (hard filter on), temporal."""
+    return [{'name': a['name'], 'cfg': e1b_arm_cfg(cfg, a), 'cnn': bool(a['patch_filter']),
+             'temporal': bool(a.get('temporal', False))} for a in cfg['arms']]
+
+
+def clip_pass(df: pd.DataFrame, cfg: dict, cam: dict, arms: list, scorer) -> tuple[dict, dict, dict, dict]:
+    """Run lane arms over TuSimple clips; frame 20 (the labeled frame) is what gets scored.
+
+    arms: list of {'name', 'cfg' (full arm config), 'cnn' (bool: hard patch filter), 'temporal' (bool)}.
+    Per frame, candidates, the warp and the CNN filter are computed ONCE and shared by all arms (they do not
+    depend on the fit model or the tracker); per frame and mask a fit cache shares side fits for the same
+    peak and model (lanes.fit_cached). Single-frame arms look at frame 20 only, so they equal lanes.run_lanes.
+    Timings charge each arm only what it would compute on its own: its evidence stages plus the side fits it
+    used (the cache keeps each fit's compute time). Failure is a value: an unreadable frame gives the
+    trackers a predict-only step; an unreadable frame 20 leaves no prediction for single-frame arms (invalid).
+    Returns (preds {arm: {image_id: x_at_rows}}, frame timings {arm: [dict per processed frame]},
+    clip timings {temporal arm: [ms per clip]}, tracker stats {temporal arm: [dict per clip]}).
+    """
+    from rsa import data, lanes
+    H_road, H_inv = lanes.road_homography(cam)
+    wh, rows_y = cam['topview_wh'], cfg['eval_rows']
+    h, w = int(wh[1]), int(wh[0])
+    need_cnn = any(a['cnn'] for a in arms)
+    any_temporal = any(a['temporal'] for a in arms)
+    cfg_cnn = cfg_set(cfg, 'lane.patch_filter', True)
+    preds = {a['name']: {} for a in arms}
+    ftimes = {a['name']: [] for a in arms}
+    ctimes = {a['name']: [] for a in arms if a['temporal']}
+    stats = {a['name']: [] for a in arms if a['temporal']}
+    for i, row in enumerate(df.itertuples()):
+        if i % 200 == 0:
+            log.info('clip %d / %d', i, len(df))
+        paths = data.clip_frame_paths(row.path) if any_temporal else [row.path]
+        tracks = {a['name']: lanes.track_new() for a in arms if a['temporal']}
+        clip_ms = {n: 0.0 for n in tracks}
+        for k, fpath in enumerate(paths, start=1):
+            last = k == len(paths)
+            img = cv2.imread(fpath, cv2.IMREAD_COLOR)
+            if img is None:
+                log.warning('unreadable frame %s: prediction-only step (invalid if single-frame)', fpath)
+                for n in tracks:
+                    c = next(a['cfg'] for a in arms if a['name'] == n)
+                    tracks[n], _ = lanes.track_step(tracks[n], {}, {}, c, h, w)
+                    if last:
+                        preds[n][row.image_id] = lanes.to_image(lanes.track_lanes(tracks[n], c, h), H_inv, wh, rows_y)
+                continue
+            t = {}
+            s = time.perf_counter()
+            mask = lanes.candidates(img, cam, cfg)
+            t['candidates'] = (time.perf_counter() - s) * 1000
+            s = time.perf_counter()
+            top_img, top_mask = lanes.to_topview(img, mask, H_road, wh)
+            t['topview'] = (time.perf_counter() - s) * 1000
+            masks = {False: top_mask}
+            if need_cnn:
+                s = time.perf_counter()
+                masks[True], _ = lanes.patch_filter(top_img, top_mask, scorer, cfg_cnn)
+                t['patch_filter'] = (time.perf_counter() - s) * 1000
+            ctx, ctx_ms, caches = {}, {}, {}
+            for key, m in masks.items():
+                s = time.perf_counter()
+                ctx[key] = lanes.fit_context(m, cfg)
+                ctx_ms[key], caches[key] = (time.perf_counter() - s) * 1000, {}
+            for a in arms:
+                n, c, e = a['name'], a['cfg'], a['cnn']
+                if a['temporal']:
+                    tracks[n], si = lanes.sequence_step(tracks[n], ctx[e], c, caches[e])
+                    fit_ms = si['fit_ms']
+                elif last:
+                    ln, _, fit_ms = lanes.fit_frame(ctx[e], c, None, caches[e])
+                else:
+                    continue
+                tt = {k_: v for k_, v in t.items() if k_ != 'patch_filter' or e}
+                tt['fit'] = ctx_ms[e] + fit_ms
+                if last:
+                    s = time.perf_counter()
+                    if a['temporal']:
+                        ln = lanes.track_lanes(tracks[n], c, h)
+                    preds[n][row.image_id] = lanes.to_image(ln, H_inv, wh, rows_y)
+                    tt['to_image'] = (time.perf_counter() - s) * 1000
+                tt['total'] = sum(tt.values())
+                ftimes[n].append(tt)
+                if a['temporal']:
+                    clip_ms[n] += tt['total']
+        for n, tr in tracks.items():
+            ctimes[n].append(clip_ms[n])
+            stats[n].append({'image_id': row.image_id,
+                             **{k_: tr[k_] for k_ in ('n_rejected', 'n_missing', 'n_reacquired', 'n_dropped')}})
+    return preds, ftimes, ctimes, stats
+
+
+def e1b_pairs(names: list[str]) -> list[tuple[str, str]]:
+    """(a, b) reported as b - a: every arm vs cnn (the final E1 arm), every other arm vs classical, and
+    cnn_temporal vs classical_temporal (the CNN's contribution under temporal smoothing)."""
+    pairs = [('cnn', n) for n in names if n != 'cnn']
+    pairs += [('classical', n) for n in names if n not in ('classical', 'cnn')]
+    if {'cnn_temporal', 'classical_temporal'} <= set(names):
+        pairs.append(('classical_temporal', 'cnn_temporal'))
+    return pairs
+
+
+def wrong_boundary_table(per_img: pd.DataFrame, names: list[str], ref: str = 'cnn',
+                         wrong_px: float = 100.0, fixed_px: float = 30.0) -> pd.DataFrame:
+    """Images where the reference arm picked a wrong boundary (valid there with MAE > wrong_px: the lane
+    width at the bottom eval row is about 500 image px, so > 100 px means a wrong line, not a noisy fit)
+    and what each arm makes of them: fixed (valid, MAE <= fixed_px), improved (valid, fixed_px < MAE <=
+    wrong_px), still wrong (valid, MAE > wrong_px), invalid."""
+    wrong = per_img[f'valid_{ref}'].astype(bool) & (per_img[f'mae_{ref}'] > wrong_px)
+    sub = per_img[wrong]
+    rows = []
+    for n in names:
+        v = sub[f'valid_{n}'].astype(bool)
+        m = sub[f'mae_{n}']
+        rows.append({'arm': n, 'n_wrong_in_ref': int(wrong.sum()), 'fixed': int((v & (m <= fixed_px)).sum()),
+                     'improved': int((v & (m > fixed_px) & (m <= wrong_px)).sum()),
+                     'still_wrong': int((v & (m > wrong_px)).sum()), 'invalid': int((~v).sum())})
+    return pd.DataFrame(rows)
+
+
+def run_e1b(cfg: dict, allow_untuned: bool = False, split: str = 'test') -> dict:
+    """E1b: from the final E1 hard-CNN arm, + quadratic lane model, + temporal smoothing, + both; and
+    classical + temporal. Frame 20 of each clip is scored exactly as in E1 (same gts, metrics, bootstrap).
+    Also checks that the classical and cnn arms reproduce runs/E1/per_image.csv (line config unchanged)."""
+    from rsa import data, evaluate
+    tuned = check_tuned(cfg, allow_untuned)
+    p, out_dir = cfg['paths'], os.path.join(cfg['paths']['runs'], cfg['name'])
+    arms = e1b_arms(cfg)
+    names = [a['name'] for a in arms]
+    scorer, lane_w = lane_scorer(cfg)
+    cam = load_camera(cfg)
+    df, gts = lane_split(cfg, split)
+    tags = lane_tags(cfg, gts)
+    t0 = time.perf_counter()
+    preds, ftimes, ctimes, stats = clip_pass(df, cfg, cam, arms, scorer)
+    wall_s = time.perf_counter() - t0
+    tables = {n: evaluate.lane_eval_table(preds[n], gts, tags) for n in names}
+    bs = cfg['bootstrap']
+    pairs = e1b_pairs(names)
+    paired = {f'{b} - {a}': evaluate.lane_paired_comparison(tables[a], tables[b], n_resamples=bs['n_resamples'],
+                                                           seed=cfg.get('seed', 0), confidence=bs['confidence'])
+              for a, b in pairs}
+    per_img = paired_per_image(tables, names, pairs)
+    os.makedirs(out_dir, exist_ok=True)
+    per_img.to_csv(os.path.join(out_dir, f'per_image{"" if split == "test" else "_" + split}.csv'), index=False)
+    seq = {n: pd.DataFrame(v) for n, v in stats.items()}
+    if seq:
+        pd.concat([d.assign(arm=n) for n, d in seq.items()]).to_csv(os.path.join(out_dir, 'tracker_stats.csv'),
+                                                                    index=False)
+
+    # Regression check against the published E1 run (same line config, same test frames).
+    e1_csv = os.path.join(p['runs'], 'E1', 'per_image.csv')
+    repro = {}
+    if split == 'test' and os.path.exists(e1_csv):
+        old = pd.read_csv(e1_csv)
+        for n in ('classical', 'cnn'):
+            if n in names and f'mae_{n}' in old:
+                m = per_img[['image_id', f'mae_{n}', f'valid_{n}']].merge(
+                    old[['image_id', f'mae_{n}', f'valid_{n}']], on='image_id', suffixes=('', '_E1'))
+                same_v = m[f'valid_{n}'].astype(bool) == m[f'valid_{n}_E1'].astype(bool)
+                a_, b_ = m[f'mae_{n}'].to_numpy(float), m[f'mae_{n}_E1'].to_numpy(float)
+                same_m = np.isclose(a_, b_, rtol=0, atol=1e-9) | (np.isnan(a_) & np.isnan(b_))
+                repro[n] = {'n': int(len(m)), 'n_valid_mismatch': int((~same_v).sum()),
+                            'n_mae_mismatch': int((~same_m).sum())}
+
+    d = per_img.copy()
+    for n in names:
+        d[f'mae_{n}'] = d[f'mae_{n}'].where(d[f'valid_{n}'].astype(bool))
+        d[f'valid_{n}'] = d[f'valid_{n}'].astype(float)
+    tag_cols = ([f'mae_{n}' for n in names] + [f'mae_diff_{b}_vs_{a}' for a, b in pairs if a == 'cnn']
+                + [f'valid_{n}' for n in names])
+    tag_tab = evaluate.per_tag_table(d[d['has_gt'].astype(bool)], 'tag', tag_cols)
+    wrong = wrong_boundary_table(per_img, names)
+    run_tabs = {n: evaluate.runtime_summary(ftimes[n]) for n in names}
+    clip_tab = pd.DataFrame([{'arm': n, 'n_clips': len(v), 'frames_per_clip': data.CLIP_FRAMES,
+                              'mean_ms_per_clip': float(np.mean(v)), 'median_ms_per_clip': float(np.median(v)),
+                              'mean_ms_per_frame': float(np.mean(v)) / data.CLIP_FRAMES}
+                             for n, v in ctimes.items() if v])
+    seq_tab = pd.DataFrame([{'arm': n, 'clips': len(s_), 'clips_with_reacquire': int((s_['n_reacquired'] > 0).sum()),
+                             'mean_rejected_per_clip': float(s_['n_rejected'].mean()),
+                             'mean_missing_per_clip': float(s_['n_missing'].mean()),
+                             'clips_with_drop': int((s_['n_dropped'] > 0).sum())}
+                            for n, s_ in seq.items() if len(s_)])
+    metrics = {'name': cfg['name'], 'split': split, 'hardware': evaluate.hardware_string(), 'arms': cfg['arms'],
+               'tuning': tuned, 'lane_weights': lane_w, 'fit': cfg['lane']['fit'],
+               'temporal': cfg['lane']['temporal'], 'pairs': [list(pr) for pr in pairs], 'wall_s': wall_s,
+               'summary': {n: evaluate.lane_summary(tables[n]) for n in names}, 'paired': paired,
+               'reproduces_E1': repro, 'wrong_boundary': wrong.to_dict('records'),
+               'per_tag': tag_tab.to_dict('records'), 'tracker': seq_tab.to_dict('records'),
+               'runtime_ms': {n: t_.to_dict('records') for n, t_ in run_tabs.items()},
+               'runtime_clip_ms': clip_tab.to_dict('records')}
+    summ = pd.DataFrame([{'arm': n, **{k: v for k, v in metrics['summary'][n].items()
+                                       if k in ('n_with_gt', 'n_valid', 'valid_fraction', 'mae_valid',
+                                                'median_mae_valid', 'mae_penalized')}} for n in names])
+    ci = pd.DataFrame([{'pair (b - a)': key, 'quantity': k, **{kk: pr[k][kk] for kk in ('mean', 'low', 'high', 'n')},
+                        'method': pr[k]['method']}
+                       for key, pr in paired.items() for k in ('mae_diff', 'valid_diff', 'mae_penalized_diff')])
+    counts = pd.DataFrame([{'pair (b - a)': key, **pr['counts']} for key, pr in paired.items()])
+    evaluate.write_metrics(out_dir, metrics, [
+        ('Tuning status', tuned),
+        ('Reproduces runs/E1 (classical, cnn per-image MAE / valid)', json.dumps(repro) if repro else 'not checked'),
+        ('Lane summary per arm (px, original image, frame 20)', summ),
+        ('Paired differences b - a (95% bootstrap CI; negative MAE = b better)', ci),
+        ('Valid/invalid counts (a = first arm of the pair)', counts),
+        ('Per tag: MAE (valid images of each arm), paired MAE diffs vs cnn, valid fraction', tag_tab),
+        ('Wrong-boundary images of the cnn arm (valid, MAE > 100 px); fixed = MAE <= 30 px', wrong),
+        ('Temporal tracker events', seq_tab),
+        ('Runtime per clip (temporal arms process 20 frames)', clip_tab)]
+        + [(f'Runtime {n} (ms per processed frame)', t_) for n, t_ in run_tabs.items()])
+    print(summ.to_string(index=False))
+    print(wrong.to_string(index=False))
+    return metrics
 
 
 def tusimple_box_set(cfg: dict):
@@ -718,6 +1129,34 @@ def tusimple_box_set(cfg: dict):
             'n_unscored': int(len(gt) - len(scored)), 'path': path}
 
 
+def load_crops(cfg: dict, split: str) -> tuple[str, np.ndarray, np.ndarray]:
+    """(npz path, x uint8 (N, 64, 64, 3), y int64) of cache/object_crops_<split>.npz (E2, E3, E5, E6)."""
+    path = os.path.join(cfg['paths']['cache'], f'object_crops_{split}.npz')
+    if not os.path.exists(path):
+        raise SystemExit(f'missing {path}: run `python main.py prep` first')
+    with np.load(path, allow_pickle=False) as z:
+        return path, z['x'], z['y'].astype(np.int64)
+
+
+def tusimple_transfer(classify, tus: dict, classes: list) -> tuple[dict, dict]:
+    """Domain-transfer row of E2/E3/E5: one classifier on the TuSimple box set (tusimple_box_set).
+
+    Boxes that could not be cropped count as wrong (-1 is never a correct class). The box set is highway
+    traffic: almost only car and background (1 bus, 0 motorcycle), so 4-class macro-F1 would average in
+    classes with no support; macro-F1 is over classes with >= 5 true boxes instead, plus their per-class F1.
+    Returns (per-seed row columns, full record for metrics.json)."""
+    from rsa import evaluate
+    yp = classify(tus['x'])[0] if len(tus['x']) else np.zeros(0, np.int64)
+    y_true = np.concatenate([tus['y_ok'], tus['y_fail']])
+    y_hat = np.concatenate([yp, np.full(len(tus['y_fail']), -1)])
+    mt = evaluate.classification_metrics(y_true, y_hat, classes)
+    present = [c for i, c in enumerate(classes) if int((y_true == i).sum()) >= 5]
+    row = {'tusimple_accuracy': mt['accuracy'],
+           'tusimple_macro_f1': float(np.mean([mt['per_class'][c]['f1'] for c in present])),
+           **{f'tusimple_f1_{c}': mt['per_class'][c]['f1'] for c in present}}
+    return row, {**mt, 'n_failed_crops': int(len(tus['y_fail'])), 'n_unscored': tus['n_unscored']}
+
+
 def run_classifier_exp(cfg: dict) -> dict:
     """E2 and E3: train each arm x seed if missing, score the fixed BDD test crops, mean +- std.
 
@@ -726,11 +1165,7 @@ def run_classifier_exp(cfg: dict) -> dict:
     from rsa import evaluate, models
     classes = list(cfg['object']['classes'])
     out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
-    test_npz = os.path.join(cfg['paths']['cache'], 'object_crops_test.npz')
-    if not os.path.exists(test_npz):
-        raise SystemExit(f'missing {test_npz}: run `python main.py prep` first')
-    with np.load(test_npz, allow_pickle=False) as z:
-        x_test, y_test = z['x'], z['y'].astype(np.int64)
+    test_npz, x_test, y_test = load_crops(cfg, 'test')
     tus = tusimple_box_set(cfg)
     device = models.get_device(cfg.get('device', 'auto'))
     per_run, rows = [], []
@@ -749,19 +1184,8 @@ def run_classifier_exp(cfg: dict) -> dict:
                    **{f'f1_{c}': met['per_class'][c]['f1'] for c in classes}}
             run_rec = {'arm': arm['name'], 'seed': seed, 'run_dir': run_dir, **met}
             if tus is not None:
-                yp = classify(tus['x'])[0] if len(tus['x']) else np.zeros(0, np.int64)
-                y_true = np.concatenate([tus['y_ok'], tus['y_fail']])
-                y_hat = np.concatenate([yp, np.full(len(tus['y_fail']), -1)])  # -1: never a correct class
-                mt = evaluate.classification_metrics(y_true, y_hat, classes)
-                # The TuSimple box set is highway traffic: almost only car and background (1 bus, 0
-                # motorcycle), so 4-class macro-F1 would average in classes with no support. Report
-                # macro-F1 over classes with >= 5 true boxes instead, plus the per-class F1 of those.
-                present = [c for i, c in enumerate(classes) if int((y_true == i).sum()) >= 5]
-                row.update(tusimple_accuracy=mt['accuracy'],
-                           tusimple_macro_f1=float(np.mean([mt['per_class'][c]['f1'] for c in present])),
-                           **{f'tusimple_f1_{c}': mt['per_class'][c]['f1'] for c in present})
-                run_rec['tusimple_boxes'] = {**mt, 'n_failed_crops': int(len(tus['y_fail'])),
-                                             'n_unscored': tus['n_unscored']}
+                row_t, run_rec['tusimple_boxes'] = tusimple_transfer(classify, tus, classes)
+                row.update(row_t)
             per_run.append(run_rec)
             rows.append({**row, 'curves': os.path.join(run_dir, 'curves.png')})
     runs = pd.DataFrame(rows)
@@ -785,7 +1209,7 @@ def run_classifier_exp(cfg: dict) -> dict:
     metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'test_set': test_npz,
                'n_test': int(len(y_test)), 'test_class_counts': np.bincount(y_test, minlength=len(classes)).tolist(),
                'seed_summary': seeds, 'domain_transfer': transfer_status, 'runs': per_run}
-    write_metrics(out_dir, metrics, [('Mean +- std over seeds (BDD100K test crops)', table),
+    evaluate.write_metrics(out_dir, metrics, [('Mean +- std over seeds (BDD100K test crops)', table),
                                      ('Domain transfer: TuSimple boxes (PSEUDO-LABELS from a COCO detector, spot-checked; '
                                       'see annotations/tusimple_boxes_README.md)', transfer),
                                      ('Per seed (learning curves in each run folder)', runs)])
@@ -800,6 +1224,194 @@ def run_e2(cfg: dict) -> dict:
 def run_e3(cfg: dict) -> dict:
     """E3: object CNN without vs with affine augmentation (arms differ only in train.object.augment)."""
     return run_classifier_exp(cfg)
+
+
+def run_e5(cfg: dict) -> dict:
+    """E5: class imbalance in the object CNN (motorcycle precision). Arms change only the loss /
+    sampler keys of train.object (loss, focal_gamma, class_weights, sampler, label_smoothing).
+
+    An arm with `posthoc_of: <arm>` trains nothing: it takes that arm's checkpoints, tunes a
+    per-class logit bias on VAL (rsa.train.fit_logit_bias -> bias.json next to best.pt) and
+    scores test with the bias added. Test is never used for any choice. Same TuSimple transfer
+    row as E2/E3. Writes runs/E5/metrics.{json,md} and confusion_<arm>_s<seed>.png.
+    """
+    from rsa import evaluate, models, train
+    classes = list(cfg['object']['classes'])
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
+    test_npz, x_test, y_test = load_crops(cfg, 'test')
+    val_npz = os.path.join(cfg['paths']['cache'], 'object_crops_val.npz')
+    tus = tusimple_box_set(cfg)
+    device = models.get_device(cfg.get('device', 'auto'))
+    arms = {a['name']: a for a in cfg['arms']}
+    per_run, rows, cms = [], [], {}
+    for arm in cfg['arms']:
+        base = arms[arm['posthoc_of']] if 'posthoc_of' in arm else arm
+        for seed in cfg['seeds']:
+            tcfg = object_train_cfg(cfg, {k: v for k, v in base.items() if k != 'posthoc_of'}, seed)
+            run_dir = os.path.join(cfg['paths']['runs'], run_name(tcfg))
+            weights = train_if_missing(tcfg, cfg, run_dir)
+            bias = None
+            if 'posthoc_of' in arm:
+                bias = train.fit_logit_bias(weights, val_npz, device)  # VAL only
+            classify = models.make_crop_classifier(weights, device, tcfg['model'],
+                                                   logit_bias=None if bias is None else bias['bias'])
+            met = evaluate.classification_metrics(y_test, classify(x_test)[0], classes)
+            cms[(arm['name'], seed)] = np.asarray(met['confusion'])
+            evaluate.save_confusion(met['confusion'], classes,
+                                    os.path.join(out_dir, f"confusion_{arm['name']}_s{seed}.png"),
+                                    title=f"{arm['name']} seed {seed}")
+            pc = met['per_class']
+            with open(os.path.join(run_dir, 'meta.json')) as f:
+                train_sec = json.load(f).get('total_sec', np.nan)
+            row = {'arm': arm['name'], 'seed': seed, 'accuracy': met['accuracy'], 'macro_f1': met['macro_f1'],
+                   **{f'{m[0]}_{c}': pc[c][m] for c in classes for m in ('precision', 'recall', 'f1')},
+                   'train_sec': 0.0 if bias is not None else train_sec}
+            if bias is not None:
+                row.update(val_f1_before=bias['val_macro_f1_before'], val_f1_after=bias['val_macro_f1_after'],
+                           bias=' '.join(f'{b:+.1f}' for b in bias['bias']))
+            run_rec = {'arm': arm['name'], 'seed': seed, 'run_dir': run_dir, 'logit_bias': bias, **met}
+            if tus is not None:
+                row_t, run_rec['tusimple_boxes'] = tusimple_transfer(classify, tus, classes)
+                row.update(row_t)
+            per_run.append(run_rec)
+            rows.append(row)
+    runs = pd.DataFrame(rows)
+    num = [c for c in runs.columns if c not in ('arm', 'seed', 'bias') and pd.api.types.is_numeric_dtype(runs[c])]
+    seeds = {a: {m: evaluate.seed_summary(runs.loc[runs.arm == a, m].dropna()) for m in num} for a in arms}
+    main_cols = ['accuracy', 'macro_f1', 'p_motorcycle', 'r_motorcycle', 'f_motorcycle',
+                 'p_bus', 'r_bus', 'f_bus', 'f_background', 'f_car']
+    table = pd.DataFrame([{'arm': a, **{m: pm(s[m]) for m in main_cols},
+                           'train_min_per_seed': f"{s['train_sec']['mean'] / 60:.1f}"} for a, s in seeds.items()])
+    if tus is not None:
+        transfer = pd.DataFrame([{'arm': a, 'bdd_macro_f1': pm(s['macro_f1']),
+                                  'tusimple_accuracy': pm(s['tusimple_accuracy']),
+                                  'tusimple_macro_f1_present_classes': pm(s['tusimple_macro_f1']),
+                                  **{m: pm(s[m]) for m in num if m.startswith('tusimple_f1_')},
+                                  'n_boxes': int(len(tus['y_ok']) + len(tus['y_fail']))} for a, s in seeds.items()])
+    else:
+        transfer = 'skipped: no tusimple_boxes.csv'
+    conf_txt = []
+    for a in arms:                                           # confusion summed over seeds
+        cm = sum(cms[(a, s)] for s in cfg['seeds'])
+        df = pd.DataFrame(cm, columns=[f'pred_{c}' for c in classes])
+        df.insert(0, 'true', classes)
+        conf_txt.append(f"### {a} (sum over {len(cfg['seeds'])} seeds; rows true, cols predicted)\n\n"
+                        + evaluate.write_markdown_table(df))
+    metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'test_set': test_npz,
+               'n_test': int(len(y_test)), 'test_class_counts': np.bincount(y_test, minlength=len(classes)).tolist(),
+               'seed_summary': seeds, 'runs': per_run}
+    evaluate.write_metrics(out_dir, metrics, [
+        ('Mean +- std over seeds (BDD100K test crops; p/r/f = precision/recall/F1)', table),
+        ('Domain transfer: TuSimple boxes (PSEUDO-LABELS from a COCO detector, spot-checked; '
+         'see annotations/tusimple_boxes_README.md)', transfer),
+        ('Confusion matrices (BDD100K test)', '\n\n'.join(conf_txt)),
+        ('Per seed (post-hoc arms: logit bias tuned on VAL; bias order = classes)', runs)])
+    return metrics
+
+
+def run_e6(cfg: dict) -> dict:
+    """E6: confidence calibration of the default object CNN (E3 no-aug checkpoints, 3 seeds).
+
+    Nothing is trained. Per seed the BDD100K TEST logits z are computed once; arms differ only in
+    how they become probabilities: baseline softmax(z), baseline_bias softmax(z + b) with the
+    E5 VAL-tuned bias (bias.json, reused when present), baseline_bias_temp softmax((z + b) / T)
+    with T fitted on VAL NLL after the bias (temperature.json, rsa.train.fit_temperature_file).
+    Metrics (rsa.calibration): accuracy, macro-F1, ECE / MCE (equal-width bins on max-prob),
+    NLL, Brier, plus reliability diagrams. Writes runs/E6/metrics.{json,md} and reliability_*.png.
+    """
+    from rsa import calibration as cal
+    from rsa import evaluate, models, train
+    classes = list(cfg['object']['classes'])
+    ccfg = cfg.get('calibration', {})
+    n_bins = int(ccfg.get('n_bins', 15))
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
+    os.makedirs(out_dir, exist_ok=True)
+    test_npz, x_test, y_test = load_crops(cfg, 'test')
+    val_npz = os.path.join(cfg['paths']['cache'], 'object_crops_val.npz')
+    device = models.get_device(cfg.get('device', 'auto'))
+    rows, per_run, pooled = [], [], {a['name']: ([], []) for a in cfg['arms']}
+    for seed in cfg['seeds']:
+        tcfg = object_train_cfg(cfg, {}, seed)               # E3 noaug baseline checkpoint
+        run_dir = os.path.join(cfg['paths']['runs'], run_name(tcfg))
+        weights = train_if_missing(tcfg, cfg, run_dir)
+        if not os.path.exists(os.path.join(run_dir, 'bias.json')):
+            train.fit_logit_bias(weights, val_npz, device)    # VAL only (same as E5)
+        bias = models.load_logit_bias(weights, 'auto')
+        t_path = os.path.join(run_dir, 'temperature.json')
+        if ccfg.get('refit_temperature', False) or not os.path.exists(t_path):
+            train.fit_temperature_file(weights, val_npz, device, logit_bias='auto')  # VAL only
+        with open(t_path) as f:
+            tinfo = json.load(f)
+        temp = models.load_temperature(weights, 'auto', bias)
+        if temp is None:
+            raise SystemExit(f'{t_path} does not match the bias in use; set calibration.refit_temperature: true')
+        model, _ = models.load_checkpoint(weights, device)
+        z_test = models.predict_logits(model, x_test, device).astype(np.float64)
+        arm_pred = {}
+        for arm in cfg['arms']:
+            logits = z_test + bias if arm.get('logit_bias') else z_test
+            t = temp if arm.get('temperature') else 1.0
+            rep = cal.calibration_report(logits, y_test, t, n_bins)
+            p = cal.softmax(logits, t)
+            pred, conf = p.argmax(1), p.max(1)
+            arm_pred[arm['name']] = pred
+            met = evaluate.classification_metrics(y_test, pred, classes)
+            rows.append({'arm': arm['name'], 'seed': seed, 'accuracy': met['accuracy'], 'macro_f1': met['macro_f1'],
+                         **{k: rep[k] for k in ('ece', 'mce', 'nll', 'brier', 'mean_confidence')},
+                         'temperature': t})
+            pooled[arm['name']][0].append(conf)
+            pooled[arm['name']][1].append((pred == y_test).astype(int))
+            cal.reliability_diagram(conf, pred == y_test, os.path.join(out_dir, f"reliability_{arm['name']}_s{seed}.png"),
+                                    f"{arm['name']} seed {seed}", n_bins)
+        # T > 0 never changes argmax: the +T arm must predict exactly what the +bias arm predicts
+        for arm in cfg['arms']:
+            if arm.get('temperature'):
+                twin = next(a['name'] for a in cfg['arms'] if a.get('logit_bias') == arm.get('logit_bias')
+                            and not a.get('temperature'))
+                assert np.array_equal(arm_pred[arm['name']], arm_pred[twin]), 'temperature changed argmax'
+        # the deployed path (make_crop_classifier with both 'auto') reproduces the +bias+T scores
+        clf = models.make_crop_classifier(weights, device, tcfg['model'], logit_bias='auto', temperature='auto')
+        lab, sc = clf(x_test[:512])
+        ref = cal.softmax(z_test[:512] + bias, temp)
+        assert np.array_equal(lab, ref.argmax(1)) and np.allclose(sc, ref.max(1), atol=1e-4)
+        per_run.append({'seed': seed, 'run_dir': run_dir, 'logit_bias': bias.tolist(), 'temperature': tinfo})
+    runs = pd.DataFrame(rows)
+    cols = ['accuracy', 'macro_f1', 'ece', 'mce', 'nll', 'brier', 'mean_confidence', 'temperature']
+    seeds = {a['name']: {m: evaluate.seed_summary(runs.loc[runs.arm == a['name'], m]) for m in cols} for a in cfg['arms']}
+    table = pd.DataFrame([{'arm': a, **{m: pm(s[m]) for m in cols}} for a, s in seeds.items()])
+    figs = []
+    for a, (confs, corrs) in pooled.items():
+        fn = f'reliability_{a}_pooled.png'
+        cal.reliability_diagram(np.concatenate(confs), np.concatenate(corrs), os.path.join(out_dir, fn),
+                                f'{a} (3 seeds pooled)', n_bins)
+        figs.append(f'- {a}: `{fn}` (per seed: `reliability_{a}_s<seed>.png`)')
+    sb, st = seeds['baseline_bias'], seeds['baseline_bias_temp']
+    t_vals = ', '.join(f"s{r['seed']} {r['temperature']['temperature']:.3f}" for r in per_run)
+    defs = (f'ECE: {n_bins} equal-width bins on the max softmax probability (conf); bin m holds conf in '
+            f'((m-1)/{n_bins}, m/{n_bins}]. ECE = sum_m |B_m|/N * |acc(B_m) - conf(B_m)|, acc = fraction of '
+            'argmax predictions that are correct, conf = mean max-prob in the bin. MCE = max of the same gap over '
+            'non-empty bins. NLL = mean -ln p(true class). Brier = mean over crops of sum_k (p_k - 1[y=k])^2 '
+            '(multiclass, range 0..2). Reliability curves come from sklearn.calibration.calibration_curve '
+            '(strategy=uniform, same bin edges) with correctness as the binary target (top-label calibration). '
+            'T is fitted on VAL only (bounded 1-D minimization of NLL over log T); test is never used for a choice. '
+            'Vector / matrix scaling was not done: they change argmax and would interfere with the macro-F1 tuned bias.')
+    note = (f"The GUI score is the max softmax probability. With the E5 bias alone it averages "
+            f"{sb['mean_confidence']['mean']:.3f} on test while accuracy is {sb['accuracy']['mean']:.3f} "
+            f"(ECE {sb['ece']['mean']:.3f}). The app and `main.py predict` now load the checkpoint with "
+            f"logit_bias='auto' and temperature='auto', i.e. score = max softmax((z + b) / T) with T = {t_vals}. "
+            f"That score averages {st['mean_confidence']['mean']:.3f} at accuracy {st['accuracy']['mean']:.3f} "
+            f"(ECE {st['ece']['mean']:.3f}): read it as an estimate of P(label correct) on BDD100K-like crops. "
+            'Labels are identical to the bias-only model. The calibration is fitted in-domain (BDD100K val); '
+            'on other cameras (TuSimple, phone photos) it is not guaranteed.')
+    metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'test_set': test_npz,
+               'n_test': int(len(y_test)), 'n_bins': n_bins, 'seed_summary': seeds, 'runs': per_run}
+    evaluate.write_metrics(out_dir, metrics, [
+        ('Mean +- std over seeds (BDD100K test crops, top-label calibration)', table),
+        ('Definitions', defs),
+        ('Reliability diagrams', '\n'.join(figs)),
+        ('What the GUI score now means', note),
+        ('Per seed', runs)])
+    return metrics
 
 
 def e4_backgrounds(cfg: dict) -> list[np.ndarray]:
@@ -852,7 +1464,7 @@ def run_e4(cfg: dict) -> dict:
     metrics = {'name': cfg['name'], 'hardware': evaluate.hardware_string(), 'n_refs': len(refs),
                'success_norm': success_norm, 'synthetic': summ.to_dict('records'),
                'paired_homography_minus_affine': paired, 'real_photos': real}
-    write_metrics(out_dir, metrics, [
+    evaluate.write_metrics(out_dir, metrics, [
         ('Synthetic warps per strength and model (succ@t = matched and normalized corner error < t)', summ),
         ('Paired homography - affine on synthetic trials (normalized median error diff, success diff; 95% CI)', ptab),
         ('Real photos per model', real_tab), ('Real photos: false positives', fp_tab)])
@@ -923,7 +1535,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--config', default='configs/E1.yaml')
     s.set_defaults(func=cmd_evaluate)
 
-    s = sub.add_parser('exp', help='run one experiment end to end (E1..E4)')
+    s = sub.add_parser('video', help='video file or frame folder -> annotated mp4 with tracks and lane departure')
+    s.add_argument('src')
+    s.add_argument('--out', required=True)
+    s.add_argument('--config', default='configs/E7.yaml')
+    s.add_argument('--every', type=int, default=None, help='run the object proposer every N frames (default 5)')
+    s.add_argument('--max-frames', type=int, default=None)
+    s.add_argument('--proposer', choices=['detector', 'sliding'], default=None)
+    s.set_defaults(func=cmd_video)
+
+    s = sub.add_parser('video-stats', help='proxy tracking stats and runtime table reported for video mode')
+    s.add_argument('--config', default='configs/E7.yaml')
+    s.set_defaults(func=cmd_video_stats)
+
+    s = sub.add_parser('exp', help='run one experiment end to end (E1..E9)')
     s.add_argument('config')
     s.add_argument('--allow-untuned', action='store_true',
                    help='E1 only: run on test without runs/<name>/tuned.yaml (result marked UNTUNED)')
@@ -931,6 +1556,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser('tune', help='tune lane thresholds on the TuSimple validation split')
     s.add_argument('config')
+    s.add_argument('--steps', default='123',
+                   help="'123' (default): fit, patch threshold, soft knobs; '45': E1b quadratic guards and "
+                        'temporal filter, on top of the values already in the config')
     s.set_defaults(func=cmd_tune)
 
     s = sub.add_parser('exp-preproc', help='gray/hsv x gaussian/bilateral comparison on validation')

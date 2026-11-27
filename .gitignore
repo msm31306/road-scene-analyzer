@@ -13,6 +13,7 @@ samples/*.jpg
 docs/examples/
 docs/gui_screenshot.png
 docs/gui_auto_screenshot.png
+docs/gui_phase3_*.png
 annotations/tusimple_boxes_check*.jpg
 
 # Model weights, run artifacts, logs (results tables are kept, see below)
@@ -36,3 +37,4 @@ docs/brief.txt
 .env
 *.token
 kaggle.json
+docs/gui_phase3_test_*.jpg

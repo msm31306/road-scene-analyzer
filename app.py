@@ -15,6 +15,14 @@ Box sources (radio "Boxes"):
 
 Frames: every coordinate shown or typed in the GUI (boxes, camera points) is in the NORMALIZED
 1280x720 frame (the photo after resize + center crop or pad to 16:9), see rsa/gui_helpers.py.
+
+Phase 3 (rsa/distance.py, rsa/gradcam.py, rsa/video.py):
+  * Distances: metres only with the calibrated TuSimple camera (unchanged trapezoid AND a photo that
+    was already 1280x720); otherwise the table says n/a (uncalibrated camera).
+  * Grad-CAM: pick a row of the box table (or the Explain dropdown) to see which crop pixels drove
+    OUR CNN's class; same weights, logit bias and temperature as the table.
+  * Video tab: rsa.video.run_video (lanes + LDW + proposals, our CNN, tracking) plus optional per-frame
+    SIFT signs and distances, written as H.264 (avc1) mp4 so the browser plays it.
 """
 from __future__ import annotations
 
@@ -40,6 +48,7 @@ from rsa import gui_helpers as gh
 from rsa import lanes as lanes_mod
 from rsa import pipeline
 from rsa import proposals as props_mod
+from rsa import video as video_mod
 
 log = logging.getLogger('rsa.app')
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -49,7 +58,11 @@ SAMPLES_DIR = os.path.join(ROOT, 'samples')
 DEMO_REFS = os.path.join(ROOT, 'annotations', 'ref_signs', 'demo')
 DISPLAY_WH = (960, 540)  # preview size sent to the browser; clicks are mapped back to 1280x720
 BOX_HEADERS = ['x', 'y', 'width', 'height']
-TABLE_COLS = ['x', 'y', 'width', 'height', 'proposal_label', 'proposal_score', 'predicted_class', 'score', 'status']
+TABLE_COLS = ['x', 'y', 'width', 'height', 'proposal_label', 'proposal_score', 'predicted_class', 'score', 'distance',
+              'status']
+NO_CALIB = 'n/a (uncalibrated camera)'
+CALIB_TOL_PX = 0.5   # slider values are rounded to 0.1 px; anything farther from the yaml is a changed camera
+VIDEO_MS_PER_FRAME = 115  # measured mean of video.run_video on this Mac (runs/E7 runtime), for the time note
 BOX_MODES = [('Auto (detector)', 'detector'), ('Auto (sliding window)', 'sliding'), ('Manual (click)', 'manual')]
 BG_COLOR = (150, 150, 150)  # dim gray for boxes our CNN rejected as background
 
@@ -100,7 +113,8 @@ def get_seams(lane_w, obj_w, device, object_model):
     if obj_w and os.path.exists(obj_w):
         from rsa import models
         classify = _cached(('obj', obj_w, os.path.getmtime(obj_w), device, object_model),
-                           lambda: models.make_crop_classifier(obj_w, models.get_device(device), object_model))
+                           lambda: models.make_crop_classifier(obj_w, models.get_device(device), object_model,
+                                                                       logit_bias='auto', temperature='auto'))
     else:
         classify = pipeline.dummy_crop_classifier
         notes.append(f'Object CNN weights not found ({obj_w}): dummy classifier, every box is "car" with score 0.')
@@ -127,6 +141,132 @@ def get_refs(ref_dir, cfg):
 def torch_device_name(device) -> str:
     from rsa import models
     return str(models.get_device(device))
+
+
+_EXPLAIN_CACHE: dict = {}
+_VIDEO_MODELS: dict = {}
+_DIST_CAMERA: dict = {}
+
+
+def get_explainer(obj_w):
+    """(model, logit bias list or None, temperature or None) for Grad-CAM, loaded once per weights file.
+    Same 'auto' bias and temperature files as get_seams, so the explained class and probability are the
+    ones in the box table. CPU always (Grad-CAM on one 64x64 crop takes a few ms)."""
+    obj_w = _abs(obj_w)
+    if not obj_w or not os.path.exists(obj_w):
+        return None
+    key = (obj_w, os.path.getmtime(obj_w))
+    if key not in _EXPLAIN_CACHE:
+        from rsa import gradcam
+        model, bias, temp = gradcam.load_explainer(obj_w, 'cpu', 'auto', 'auto')
+        _EXPLAIN_CACHE[key] = (model, None if bias is None else np.asarray(bias, float).tolist(),
+                               None if temp is None else float(temp))
+    return _EXPLAIN_CACHE[key]
+
+
+def get_video_models(cfg, lane_w, obj_w):
+    """video.load_models once per weights pair (mtime in the key, like get_seams)."""
+    lw, ow = _abs(lane_w), _abs(obj_w)
+    for p in (lw, ow):
+        if not p or not os.path.exists(p):
+            raise FileNotFoundError(f'video mode needs trained weights; not found: {p}')
+    key = (lw, os.path.getmtime(lw), ow, os.path.getmtime(ow), str(cfg.get('device')))
+    if key not in _VIDEO_MODELS:
+        _VIDEO_MODELS.clear()
+        _VIDEO_MODELS[key] = video_mod.load_models(cfg, lw, ow)
+    return _VIDEO_MODELS[key]
+
+
+def distance_cfg(cfg):
+    """The config whose distance block is used: the chosen one, or demo.yaml when it has none (E1 to E7)."""
+    return cfg if 'distance' in cfg else BASE_CFG
+
+
+def distance_camera(cfg):
+    """distance.build_camera for the calibrated TuSimple camera (configs/camera_tusimple.yaml), cached."""
+    from rsa import distance
+    dc = distance_cfg(cfg)
+    key = (_abs(dc['camera']), repr(dc['distance'].get('calib')), dc['distance'].get('focal_px'))
+    if key not in _DIST_CAMERA:
+        c = copy.deepcopy(dc)
+        c['camera'] = _abs(c['camera'])
+        _DIST_CAMERA[key] = distance.build_camera(c)
+    return _DIST_CAMERA[key]
+
+
+def camera_is_calibrated(src_wh, params, cam_label) -> bool:
+    """Metres are only meaningful with the camera they were calibrated for (runs/E8): the TuSimple
+    trapezoid unchanged (sliders within CALIB_TOL_PX of camera_tusimple.yaml, no auto camera) AND an
+    image that was already the 1280x720 pipeline size (no resize, crop or pad changed the pixels)."""
+    if src_wh is None or tuple(int(v) for v in src_wh) != gh.PIPELINE_WH or cam_label != 'slider':
+        return False
+    p = gh.sanitize_params(params)
+    return all(abs(p[k] - DEFAULT_PARAMS[k]) <= CALIB_TOL_PX for k in gh.PARAM_KEYS)
+
+
+HORIZON_TOL_PX = 30.0  # TuSimple frames: auto VP row within about 20 px of the camera's; BDD100K frames 33 to 290 px off
+
+
+def horizon_mismatch(imgs) -> tuple[bool, float | None]:
+    """A 1280x720 frame from ANOTHER camera passes the size test, so the horizon is checked too: the median
+    auto vanishing-point row (Canny + Hough, gui_helpers) over imgs must be within HORIZON_TOL_PX of the
+    TuSimple camera's. Measured on 24 TuSimple test frames (0 flagged) and 11 BDD100K frames with a VP
+    (11 flagged). No VP found: (True, None), the camera cannot be confirmed, so no metres (1 of 25 TuSimple
+    frames had no VP; video mode tries 3 probe frames)."""
+    ys = [v[1] for v in (gh.estimate_vanishing_point(im) for im in imgs) if v is not None]
+    if not ys:
+        return True, None
+    vy = float(np.median(ys))
+    return abs(vy - DEFAULT_PARAMS['vp_y']) > HORIZON_TOL_PX, vy
+
+
+def horizon_note(vy) -> str:
+    if vy is None:
+        return 'no vanishing point was found, so the camera cannot be confirmed as the TuSimple one'
+    return (f"the horizon (vanishing point row {vy:.0f}) is not the TuSimple camera's "
+            f"({DEFAULT_PARAMS['vp_y']:.0f}), so this is another camera")
+
+
+def box_distances(boxes_df, labels, cfg, image_wh):
+    """distance.estimate_distances for vehicle boxes (x, y, width, height columns) with the TuSimple camera."""
+    from rsa import distance
+    if boxes_df is None or len(boxes_df) == 0:
+        return []
+    return distance.estimate_distances(boxes_df, list(labels), distance_cfg(cfg), distance_camera(cfg),
+                                       image_wh=image_wh)
+
+
+MAX_SHOWN_M = 150.0  # beyond this a few px of box error moves the estimate by tens of metres: show '>150 m'
+
+
+def dist_label(d) -> str:
+    """distance.distance_label, capped at MAX_SHOWN_M (far boxes near the horizon are not meaningful in metres)."""
+    from rsa import distance
+    if np.isfinite(d.get('distance_m', np.nan)) and d['distance_m'] > MAX_SHOWN_M:
+        return f'>{MAX_SHOWN_M:.0f} m'
+    return distance.distance_label(d)
+
+
+def distance_text(d) -> str:
+    """Table text for one estimate: '23 m (ground plane)', '~41 m* (size prior)' or 'n/a (flags)'."""
+    lab = dist_label(d)
+    if lab:
+        return f"{lab} ({d['method'].replace('_', ' ')})"
+    return 'n/a (' + (', '.join(f.replace('_', ' ') for f in d.get('flags', [])) or 'no estimate') + ')'
+
+
+def draw_distance_label(img, box, text, color=(255, 255, 255)):
+    """Small dark label just below a box (inside the image), e.g. '23 m'."""
+    if not text:
+        return img
+    x, y, w, h = (int(round(float(v))) for v in box)
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+    H, W = img.shape[:2]
+    lx = min(max(0, x), max(0, W - tw - 6))
+    ly = y + h + 2 if y + h + th + base + 6 < H else max(0, y + h - th - base - 6)
+    cv2.rectangle(img, (lx, ly), (lx + tw + 6, ly + th + base + 4), (20, 20, 20), -1)
+    cv2.putText(img, text, (lx + 3, ly + th + 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+    return img
 
 
 # ---------------------------------------------------------------- small conversions
@@ -205,25 +345,26 @@ def rotate_bgr(img, deg):
     return img if k == 0 else np.ascontiguousarray(np.rot90(img, -k))
 
 
-def load_image(path, mode, rot=0):
+def load_image_wh(path, mode, rot=0):
     """Read (EXIF-aware), rotate by rot degrees clockwise, normalize to 1280x720.
-    Returns (image BGR or None, message)."""
+    Returns (image BGR or None, message, (w, h) of the photo after rotation, before normalization)."""
     if not path:
-        return None, ''
+        return None, '', None
     img = rotate_bgr(gh.load_image_bgr(path), rot or 0)
     h, w = img.shape[:2]
     norm = gh.normalize_image(img, gh.PIPELINE_WH, mode=mode)
     msg = f'Loaded {w}x{h}' + ('' if (w, h) == gh.PIPELINE_WH else
                                f', {"center-cropped" if mode == "crop" else "padded"} to 1280x720')
-    return norm, msg
+    return norm, msg, (int(w), int(h))
 
 
 def on_upload(path, mode, rot, *vals):
-    img, msg = load_image(path, mode, rot)
+    """Outputs: normalized image, clicks, box table, preview, hint, original (w, h) (for distances)."""
+    img, msg, wh = load_image_wh(path, mode, rot)
     if img is not None and rot:
         msg += f', rotated {int(rot)} deg clockwise'
     hint = badge('info', html.escape(msg) + '. Analyzing automatically...') if img is not None else ''
-    return img, [], boxes_frame([]), preview(img, params_from_values(vals), []), hint
+    return img, [], boxes_frame([]), preview(img, params_from_values(vals), []), hint, wh
 
 
 def on_redraw(img, clicks, df, *vals):
@@ -352,7 +493,8 @@ def get_proposals(img, box_mode, classify, cam, cfg, det_thr, sw_thr, min_side, 
         if key not in _PROP_CACHE:
             if len(_PROP_CACHE) > 16:
                 _PROP_CACHE.clear()
-            _PROP_CACHE[key] = props_mod.detector_proposals(img, float(det_thr), float(min_side), dev)
+            _PROP_CACHE[key] = props_mod.clean_proposals(  # drop own-hood boxes and part duplicates (GUI only)
+                props_mod.detector_proposals(img, float(det_thr), float(min_side), dev), (img.shape[1], img.shape[0]))
         out = _PROP_CACHE[key].copy()
         timings['gui.proposals.detector'] = (time.perf_counter() - t0) * 1000
         return out, ''
@@ -382,11 +524,92 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
 
     Outputs (in order): overlay, top view, status HTML, box table, sign table, timings table,
     download files, 4 stage images, the editable box table, the preview, the camera used.
+    The original photo size is unknown here, so distances show n/a; the GUI calls analyze_ui.
     """
+    return _analyze(img, None, df, use_lanes, use_objects, use_signs, use_cnn, show_stages, cfg_path, lane_w, obj_w,
+                    refs_dir, device, box_mode, hide_bg, det_thr, sw_thr, min_side, *vals)[:14]
+
+
+def analyze_ui(img, src_wh, df, *rest):
+    """analyze plus the phase 3 outputs: Explain dropdown, Grad-CAM image, Grad-CAM caption, explain state.
+    src_wh: (w, h) of the photo before normalization (from on_upload), needed for the distance rule."""
+    return _analyze(img, src_wh, df, *rest)
+
+
+def _explain_outputs(img, ex, obj_w, idx=None):
+    """(dropdown update, Grad-CAM image, caption) for the row idx of the explain state (None = default row)."""
+    choices = [(c, i) for c, i in ex.get('choices', [])]
+    if not choices:
+        return (gr.update(choices=[], value=None),
+                placeholder('No classified box to explain.\nRun Analyze with Objects on.'),
+                'Grad-CAM shows which pixels of a box crop drove our CNN; it appears once a box is classified.')
+    if idx is None:
+        idx = ex.get('default', choices[0][1])
+    image, cap = explain_row(img, ex, idx, obj_w)
+    return gr.update(choices=choices, value=idx), image, cap
+
+
+def explain_row(img, ex, idx, obj_w):
+    """Grad-CAM of OUR object CNN for row idx: (RGB panel: letterboxed crop | overlay, Markdown caption).
+    The class and probability come from gradcam.explain_box with the table's weights, 'auto' logit bias and
+    temperature (rsa.models.make_crop_classifier settings), so they equal the table row."""
+    from rsa import data, gradcam
+    if img is None or idx is None or idx not in ex.get('rows', {}):
+        return placeholder('Pick a box to explain.'), ''
+    row = ex['rows'][idx]
+    exp = get_explainer(obj_w)
+    if exp is None:
+        return (placeholder('Object CNN weights not found:\nGrad-CAM needs the trained model.'),
+                'Grad-CAM needs the trained object CNN weights.')
+    model, bias, temp = exp
+    crop_px, pad = int(ex.get('crop', 64)), float(ex.get('pad', 0.10))
+    t0 = time.perf_counter()
+    ov, info = gradcam.explain_box(model, img, row['box'], crop=crop_px, pad=pad, logit_bias=bias,
+                                   temperature=temp, size=256, return_info=True)
+    ms = (time.perf_counter() - t0) * 1000
+    crop = data.letterbox_crop(img, *[float(v) for v in row['box']], size=crop_px, pad=pad)
+    crop = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_NEAREST)
+    panel = np.full((256 + 28, 256 * 2 + 8, 3), 255, np.uint8)
+    panel[28:, :256] = crop
+    panel[28:, 264:] = ov
+    for x, t in ((4, 'input crop 64x64'), (268, 'Grad-CAM (red = evidence)')):
+        cv2.putText(panel, t, (x, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (40, 40, 40), 1, cv2.LINE_AA)
+    cap = (f"**Box {idx + 1}: {info['class_name']}, p = {info['prob']:.3f}** (calibrated probability, the same "
+           f"weights, logit bias and temperature as the box table; table says {row['label']} {row['score']:.3f}). "
+           'How to read it: red and yellow areas are the crop pixels that pushed our CNN most toward this '
+           'class, blue areas mattered little; a good map sits on the vehicle body, not on road or sky. '
+           f'({ms:.0f} ms, layer {gradcam.DEFAULT_LAYER.get(type(model).__name__, "default")})')
+    return to_rgb(panel), cap
+
+
+def on_explain(img, ex, idx, obj_w):
+    """Explain dropdown changed by the user."""
+    if not ex or idx is None:
+        return placeholder('Pick a box to explain.'), ''
+    return explain_row(img, ex, int(idx), obj_w)
+
+
+def on_box_select(img, ex, obj_w, evt: gr.SelectData):
+    """A click on a row of the result box table explains that box (row index = table index)."""
+    if not ex or evt is None or evt.index is None:
+        return gr.update(), gr.update(), gr.update()
+    r = int(evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index)
+    if r not in ex.get('rows', {}):
+        return gr.update(), placeholder(f'Row {r + 1} was not classified\n(no Grad-CAM).'), ''
+    image, cap = explain_row(img, ex, r, obj_w)
+    return gr.update(value=r), image, cap
+
+
+def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
+             cfg_path, lane_w, obj_w, refs_dir, device,
+             box_mode, hide_bg, det_thr, sw_thr, min_side, *vals):
+    """Shared body of analyze / analyze_ui: the 14 analyze outputs followed by the explain dropdown,
+    Grad-CAM image, Grad-CAM caption and explain state."""
     t_gui = time.perf_counter()
     if img is None:
         return (None, None, badge('warn', 'Upload a road photo or click one of the examples first.'),
-                None, None, None, None, None, None, None, None, gr.update(), gr.update(), None)
+                None, None, None, None, None, None, None, None, gr.update(), gr.update(), None,
+                gr.update(choices=[], value=None), None, '', {})
     cfg = copy.deepcopy(pipeline.load_config(_abs(cfg_path) or DEFAULT_CONFIG))
     cfg['lane']['patch_filter'] = bool(use_cnn)
     params = params_from_values(vals)
@@ -442,6 +665,34 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
     if len(fr.boxes) and not hide_bg:
         overlay = _draw_background_boxes(overlay, fr.boxes[is_bg])
 
+    # ---- distances (rsa/distance.py): metres only with the calibrated TuSimple camera
+    calibrated = camera_is_calibrated(src_wh, params, cam_label)
+    horizon_off, horizon_y = horizon_mismatch([img]) if calibrated else (False, None)
+    calibrated = calibrated and not horizon_off
+    is_veh = ((fr.boxes['status'] == 'processed') & ~is_bg).values if len(fr.boxes) else np.zeros(0, bool)
+    dist_col = ['' for _ in range(len(fr.boxes))]
+    n_metres = 0
+    if len(fr.boxes) and is_veh.any():
+        veh = fr.boxes[is_veh]
+        if calibrated:
+            t_d = time.perf_counter()
+            try:
+                dists = box_distances(veh, veh['predicted_class'].astype(str), cfg, src_wh)
+            except Exception as e:  # never lose the rest of the result over the distance step
+                log.exception('distance estimate failed')
+                notes.append(f'Distance estimate failed ({type(e).__name__}: {e}).')
+                dists = [{'distance_m': np.nan, 'method': 'none', 'flags': ['failed']}] * len(veh)
+            timings_gui['gui.distances'] = (time.perf_counter() - t_d) * 1000
+            from rsa import distance as distance_mod
+            for j, (pos, r) in enumerate(zip(np.flatnonzero(is_veh), veh.itertuples())):
+                dist_col[pos] = distance_text(dists[j])
+                lab = dist_label(dists[j])
+                n_metres += bool(lab)
+                draw_distance_label(overlay, (r.x, r.y, r.width, r.height), lab)
+        else:
+            for pos in np.flatnonzero(is_veh):
+                dist_col[pos] = NO_CALIB
+
     # ---- status lines
     if not use_lanes:
         lines.append(badge('info', 'Lanes: hidden (Lanes switched off).'))
@@ -489,6 +740,19 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
         if box_mode == 'sliding':
             lines.append(badge('info', 'Sliding window uses only our crop CNN, which was not trained as a detector: '
                                'expect extra boxes on road texture and signs and misses on far cars.'))
+    if use_objects and is_veh.any():
+        if calibrated:
+            lines.append(badge('ok', f'Distances: {n_metres} of {int(is_veh.sum())} vehicles in metres, flat-road '
+                               'ground plane of the calibrated TuSimple camera (runs/E8); "~ m*" = size prior '
+                               'fallback. Approximate: about 1 px of box-bottom error is several metres far away.'))
+        else:
+            why = (horizon_note(horizon_y) if horizon_off
+                   else 'the photo was resized to 1280x720' if src_wh is not None and tuple(src_wh) != gh.PIPELINE_WH
+                   else 'the auto vanishing point camera is in use' if cam_label == 'auto'
+                   else 'the trapezoid differs from the TuSimple camera' if src_wh is not None
+                   else 'the photo size is unknown')
+            lines.append(badge('info', f'Distances: {NO_CALIB}. Metres need the TuSimple camera geometry '
+                               f'(a 1280x720 dash-cam frame with the default trapezoid); here {why}.'))
     if not use_signs:
         lines.append(badge('info', 'Signs: switched off.'))
     elif refs is None:
@@ -518,6 +782,7 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
         bt.loc[is_bg.values, 'status'] = 'rejected: background'
         for c in BOX_HEADERS:
             bt[c] = bt[c].astype(float).round(1)
+    bt['distance'] = dist_col if len(bt) else []
     bt = bt[TABLE_COLS]
     st = pd.DataFrame([{'reference': s.get('ref_id'), 'status': s.get('status'), 'matches': s.get('n_matches'),
                         'inliers': pipeline._count(s.get('inliers'))} for s in fr.signs],
@@ -536,8 +801,24 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
     shown = box_rows if (box_mode != 'manual' or not use_objects) else boxes_list(df)
     table = boxes_frame(shown) if (box_mode != 'manual') else gr.update()
     prev_img = preview(img, params, shown, cam=None if cam_label != 'auto' else cam)
+
+    # ---- Grad-CAM state: every classified row of the box table can be explained; default = first vehicle
+    ex = {'rows': {}, 'choices': [], 'crop': int(cfg['object'].get('crop', 64)),
+          'pad': float(cfg['object'].get('pad', 0.10))}
+    if len(bt) and classify is not pipeline.dummy_crop_classifier:
+        for i, r in bt.iterrows():
+            if fr.boxes['status'].iloc[i] != 'processed':
+                continue
+            raw = fr.boxes.iloc[i]           # exact box (the table is rounded; small crops are sensitive to it)
+            ex['rows'][int(i)] = {'box': (float(raw.x), float(raw.y), float(raw.width), float(raw.height)),
+                                  'label': str(r.predicted_class), 'score': float(r.score)}
+            ex['choices'].append((f'Box {i + 1}: {r.predicted_class} {float(r.score):.3f}', int(i)))
+        veh_rows = [int(i) for i in np.flatnonzero(is_veh)]
+        if ex['rows']:
+            ex['default'] = veh_rows[0] if veh_rows else next(iter(ex['rows']))
+    explain = _explain_outputs(img, ex, obj_w)
     return (to_rgb(overlay), to_rgb(top), '\n'.join(lines), bt, st, tt,
-            [paths['geometry'], paths['predictions']], *stages, table, prev_img, cam)
+            [paths['geometry'], paths['predictions']], *stages, table, prev_img, cam, *explain, ex)
 
 
 def on_stages(img, show, cam, cfg_path, lane_w, obj_w, device, *vals):
@@ -554,16 +835,214 @@ def on_stages(img, show, cam, cfg_path, lane_w, obj_w, device, *vals):
 
 def load_example(path, mode, *rest):
     """Example click: load the sample, preload its boxes from samples/boxes.csv (used in Manual
-    mode), analyze at once."""
-    img, msg = load_image(path, mode)
+    mode), analyze at once. Outputs: image, clicks, original (w, h), then the analyze_ui outputs."""
+    img, msg, wh = load_image_wh(path, mode)
     stem = os.path.splitext(os.path.basename(path))[0] if path else ''
     rows = SAMPLE_BOXES[SAMPLE_BOXES['image_id'].astype(str) == stem]
     boxes = [tuple(float(v) for v in r) for r in rows[BOX_HEADERS].itertuples(index=False)]
     df = boxes_frame(boxes)
-    out = list(analyze(img, df, *rest))
-    if isinstance(out[-3], dict):  # manual mode leaves the table alone: show the sample boxes
-        out[-3] = df
-    return (img, [], *out)
+    out = list(analyze_ui(img, wh, df, *rest))
+    if isinstance(out[11], dict):  # manual mode leaves the table alone: show the sample boxes
+        out[11] = df
+    return (img, [], wh, *out)
+
+
+# ---------------------------------------------------------------- video tab
+
+ROTATIONS = [('No rotation', 0), ('Rotate right 90°', 90), ('Rotate left 90°', 270), ('Rotate 180°', 180)]
+FITS = [('Auto (letterbox if not 16:9)', 'auto'), ('Center crop to 16:9', 'crop'), ('Letterbox (pad) to 16:9', 'pad')]
+CAMERA_PROBE_FRAMES = (0, 10, 20)  # first-frame indices tried by choose_camera (camera then fixed for the clip)
+
+
+def video_time_note(max_frames, use_signs=False, sign_every=10):
+    n = int(max_frames or 0)
+    s = (f'Expected time: about {VIDEO_MS_PER_FRAME} ms per frame on this Mac, so {n} frames take about '
+         f'{n * VIDEO_MS_PER_FRAME / 1000:.0f} s')
+    return s + (f', plus the sign search every {int(sign_every)} frames.' if use_signs else '.')
+
+
+def video_cfg(cfg_path):
+    """Pipeline config for video mode: the chosen config, with demo.yaml's ldw / video / distance blocks
+    when it has none, and absolute paths (rsa.video reads cfg['camera'] itself)."""
+    cfg = copy.deepcopy(pipeline.load_config(_abs(cfg_path) or DEFAULT_CONFIG))
+    for k in ('ldw', 'video', 'distance'):
+        cfg.setdefault(k, copy.deepcopy(BASE_CFG[k]))
+    cfg['camera'] = _abs(cfg['camera'])
+    return cfg
+
+
+def probe_frames(path, rot, fit, idx=CAMERA_PROBE_FRAMES):
+    """(raw (w, h) after rotation, fit mode actually used, [prepared 1280x720 frames at idx])."""
+    raw_wh, frames = None, []
+    for k, raw in enumerate(video_mod.iter_frames(path, max(idx) + 1)):
+        if raw is None:
+            continue
+        r = video_mod.rotate_frame(raw, rot)
+        if raw_wh is None:
+            raw_wh = (int(r.shape[1]), int(r.shape[0]))
+            if fit == 'auto':
+                fit = 'crop' if abs(raw_wh[0] / raw_wh[1] - 16 / 9) < 0.03 else 'pad'
+        if k in idx:
+            frames.append(video_mod.to_pipeline_frame(r, fit))
+    return raw_wh, ('crop' if fit == 'auto' else fit), frames
+
+
+def video_camera(frames, cfg, score):
+    """The image tab's choose_camera on the first frames, once per clip. TuSimple camera if it gives both
+    lanes on any probe frame; else the first auto vanishing-point camera that does; else TuSimple.
+    Returns (cam dict, 'tusimple' | 'auto' | 'tusimple_fallback', vp or None)."""
+    base = lanes_mod.load_camera(cfg['camera'])
+    autos = []
+    for f in frames:
+        cam, label, vp = choose_camera(f, base, cfg, score, True, {})
+        if label == 'slider':
+            return base, 'tusimple', None
+        if label == 'auto':
+            autos.append((cam, vp))
+    if autos:
+        return autos[0][0], 'auto', autos[0][1]
+    return base, 'tusimple_fallback', None
+
+
+def make_video_hook(cfg, refs, sign_every, use_signs, use_dist, stats):
+    """frame_hook for video.run_video: per-frame SIFT signs every sign_every frames (the image tab's code
+    path, pipeline._sign_path; drawn until the next search and labeled untracked) and distance labels
+    under tracked vehicles (only when the caller decided the camera is calibrated)."""
+    classes = list(cfg['object']['classes'])
+    last = {'signs': [], 'frame': None}
+    stats.update({'sign_runs': 0, 'sign_ms': [], 'sign_matches': 0, 'dist_ms': []})
+
+    def hook(img, frame, i, rows):
+        if use_signs and refs and (i - 1) % max(1, int(sign_every)) == 0:
+            t0 = time.perf_counter()
+            info = {'path_status': {}, 'errors': {}}
+            res = pipeline._sign_path(img, refs, cfg, {}, info)
+            stats['sign_ms'].append((time.perf_counter() - t0) * 1000)
+            stats['sign_runs'] += 1
+            last['signs'] = [s for s in res if s.get('status') == 'matched' and s.get('corners_img') is not None]
+            last['frame'] = i
+            stats['sign_matches'] += len(last['signs'])
+        for s in last['signs']:
+            q = pipeline._finite_pts(s['corners_img'])
+            if q is None or len(q) != 4:
+                continue
+            cv2.polylines(frame, [np.round(q).astype(np.int32)], True, pipeline.MAGENTA, 3, cv2.LINE_AA)
+            bx, by = q.min(axis=0)
+            bw, bh = q.max(axis=0) - q.min(axis=0)
+            pipeline._put_label(frame, f"sign {s.get('ref_id')} (per-frame, untracked, f{last['frame']})",
+                                (bx, by, bw, bh), pipeline.MAGENTA)
+        if use_dist:
+            veh = [r for r in rows if r['label'] < len(classes) and classes[r['label']] != 'background']
+            if veh:
+                t0 = time.perf_counter()
+                b = pd.DataFrame([{k: r[k] for k in ('x', 'y', 'width', 'height')} for r in veh])
+                ds = box_distances(b, [classes[r['label']] for r in veh], cfg, gh.PIPELINE_WH)
+                from rsa import distance as distance_mod
+                for r, d in zip(veh, ds):
+                    draw_distance_label(frame, (r['x'], r['y'], r['width'], r['height']), dist_label(d))
+                stats['dist_ms'].append((time.perf_counter() - t0) * 1000)
+        return frame
+    return hook
+
+
+def _episodes(warn):
+    """Number of lane-departure warning episodes (runs of consecutive non-zero warning frames)."""
+    w = np.asarray(warn, int) != 0
+    return int(np.sum(w[1:] & ~w[:-1]) + (1 if len(w) and w[0] else 0))
+
+
+def on_video(path, every, max_frames, proposer, rot, fit, use_signs, sign_every, use_dist,
+             cfg_path, lane_w, obj_w, refs_dir, progress=gr.Progress()):
+    """Video tab: annotate an uploaded clip. Outputs: annotated mp4, [tracks CSV, frames CSV], summary HTML,
+    track table."""
+    if not path:
+        return (None, None, badge('warn', 'Upload a video first (mp4 or mov).'), None)
+    t_all = time.perf_counter()
+    try:
+        cfg = video_cfg(cfg_path)
+        progress(0, desc='Loading models')
+        models_ = get_video_models(cfg, lane_w, obj_w)
+        progress(0, desc='Choosing the camera on the first frames')
+        raw_wh, fit_used, probes = probe_frames(path, int(rot or 0), fit)
+        if raw_wh is None:
+            return (None, None, badge('bad', 'Could not read any frame of this video (codec not supported by '
+                                      'OpenCV?). Try an H.264 mp4.'), None)
+        cam, cam_label, vp = video_camera(probes, cfg, models_[0])
+        calibrated = cam_label == 'tusimple' and raw_wh == gh.PIPELINE_WH
+        horizon_off, horizon_y = horizon_mismatch(probes) if calibrated else (False, None)
+        calibrated = calibrated and not horizon_off
+        cfg['video']['clean_proposals'] = True  # hood and part-duplicate filter (GUI only)
+        ldw_off = cam_label == 'tusimple_fallback'  # no camera gave both lanes on the probes: offsets are guesses
+        if ldw_off:
+            cfg['ldw']['threshold_m'] = float('inf')  # banner never fires; the offset readout stays for reference
+        refs = get_refs(refs_dir, cfg) if use_signs else None
+        stats: dict = {}
+        hook = make_video_hook(cfg, refs, sign_every, bool(use_signs), bool(use_dist) and calibrated, stats)
+        out_dir = tempfile.mkdtemp(prefix='rsa_video_')
+        out_path = os.path.join(out_dir, 'annotated.mp4')
+
+        def prog(i, n):
+            progress((i, n) if n else None, desc=f'Frame {i}' + (f' of {n}' if n else ''), unit='frames')
+        summ = video_mod.run_video(cfg, path, out_path, propose_every=int(every), max_frames=int(max_frames),
+                                   proposer=proposer, models_=models_, progress=prog, fit=fit_used,
+                                   rotate=int(rot or 0), cam=None if cam_label != 'auto' else cam,
+                                   fourcc='avc1', fallback_fourcc='mp4v', frame_hook=hook)
+    except Exception as e:  # say what failed instead of a red Error badge
+        log.exception('video failed')
+        return (None, None, badge('bad', f'Video processing failed: {html.escape(type(e).__name__)}: '
+                                  f'{html.escape(str(e))}'), None)
+    frames = pd.read_csv(summ['frames_csv'])
+    n_warn = int((frames['warning'] != 0).sum()) if len(frames) else 0
+    n_ep = _episodes(frames['warning']) if len(frames) else 0
+    ts = summ['tracks']
+    st = summ.get('ms_per_stage', {})
+    stage_txt = ', '.join(f'{k} {v:.0f}' for k, v in st.items() if k != 'total')
+    cam_txt = {'tusimple': 'TuSimple camera (camera_tusimple.yaml)',
+               'auto': (f'auto vanishing point camera at ({vp[0]:.0f}, {vp[1]:.0f}), chosen on the first frames '
+                        'because the TuSimple trapezoid did not give both lanes') if vp else '',
+               'tusimple_fallback': 'TuSimple camera; the auto vanishing point camera did not give both lanes '
+                                    'on the first frames either, so lanes may be missing'}[cam_label]
+    fit_txt = {'crop': 'center-cropped', 'pad': 'letterboxed'}[fit_used]
+    lines = [badge('ok', f"Processed {summ['n_frames']} frames ({raw_wh[0]}x{raw_wh[1]}"
+                   + (f', rotated {int(rot)}°' if rot else '') + f', {fit_txt} to 1280x720) at '
+                   f"{summ['ms_per_frame']:.0f} ms per frame (median {summ['ms_per_frame_median']:.0f}); "
+                   f'total {time.perf_counter() - t_all:.1f} s. Video codec: {summ.get("fourcc")}.'),
+             badge('info', f'Camera: {cam_txt}.'),
+             badge('info', 'Lane departure: switched off for this clip, because no camera gave both lane '
+                   'boundaries on the first frames (warnings would be guesses).') if ldw_off else
+             badge('warn' if n_warn else 'ok', f'Lane departure: {n_ep} warning episode(s), {n_warn} frame(s) '
+                   f"with the banner (threshold {summ['ldw']['threshold_m']:.2f} m, hysteresis {summ['ldw']['k']} "
+                   'frames; assumes the camera on the vehicle centre line).'
+                   + ('' if calibrated else ' Not verified for this camera: the metre scale is the TuSimple '
+                      "camera's, so treat these warnings as unreliable.")),
+             badge('info', f"Tracks: {ts['n_tracks_all']} in total, {ts['n_tracks']} seen at least twice "
+                   f"(proposals every {summ['propose_every']} frames by the {summ['proposer']}; class = mean of "
+                   'our CNN calibrated probabilities per track).')]
+    if use_signs:
+        if not refs:
+            lines.append(badge('warn', f'Signs: no reference images in {html.escape(str(refs_dir))}.'))
+        else:
+            ms = float(np.mean(stats['sign_ms'])) if stats['sign_ms'] else float('nan')
+            lines.append(badge('info', f"Signs: SIFT searched every {int(sign_every)} frames ({stats['sign_runs']} "
+                               f"runs, {ms:.0f} ms each, about {ms / max(1, int(sign_every)):.0f} ms per frame on "
+                               f"average); {stats['sign_matches']} matches. Sign boxes are per-frame and untracked."))
+    if use_dist and not calibrated:
+        lines.append(badge('info', f'Distances: {NO_CALIB}. ' + (horizon_note(horizon_y)[0].upper() + horizon_note(horizon_y)[1:] + '. '
+                           if horizon_off else '') + 'Metres need 1280x720 TuSimple-like footage with the '
+                           'TuSimple camera.'))
+    elif use_dist:
+        lines.append(badge('ok', 'Distances: metres under each tracked vehicle (flat-road ground plane of the '
+                           'calibrated TuSimple camera, approximate).'))
+    lines.append(f'<div class="rsa-time">Mean ms per stage: {html.escape(stage_txt)}</div>')
+    tl = pd.DataFrame(summ.get('track_list') or [])
+    if len(tl):
+        tl = tl[['track_id', 'label', 'prob', 'first_frame', 'last_frame', 'n_obs']]
+        is_bg = tl['label'] == 'background'          # drawn thin grey in the video; listed last here
+        tl = (tl.assign(_bg=is_bg).sort_values(['_bg', 'n_obs'], ascending=[True, False]).drop(columns='_bg')
+              .reset_index(drop=True))
+        tl.loc[tl['label'] == 'background', 'label'] = 'background (not a vehicle)'
+        tl['prob'] = tl['prob'].astype(float).round(3)
+    return out_path, [summ['tracks_csv'], summ['frames_csv']], '\n'.join(lines), tl
 
 
 # ---------------------------------------------------------------- layout
@@ -599,100 +1078,149 @@ def build_ui():
         click_state = gr.State([])     # pending corner clicks, 1280x720 frame
         rot_state = gr.State(0)        # clockwise rotation (deg) applied to the uploaded photo
         cam_state = gr.State(None)     # camera dict the last Analyze actually used (for the stage panels)
+        src_state = gr.State(None)     # (w, h) of the photo before normalization (distance calibration rule)
+        explain_state = gr.State({})   # classified rows of the box table, for Grad-CAM
         gr.Markdown('# Road Scene Analyzer\nDrop a road photo: lanes, vehicle boxes classified by our CNN, matched '
                     'road signs and a bird\'s-eye view are computed automatically.', elem_id='rsa-title')
 
-        with gr.Row(equal_height=False):
-            with gr.Column(scale=2, min_width=320):
-                upload = gr.Image(type='filepath', image_mode=None, sources=['upload', 'clipboard'],
-                                  label='Road photo (drag and drop; analysis starts at once)', height=230)
-                with gr.Row():
-                    rot_l = gr.Button('Rotate left 90°', size='sm')
-                    rot_r = gr.Button('Rotate right 90°', size='sm')
-                ex = gr.Examples(examples=[[p] for p in examples], inputs=[upload],
-                                 label='Examples: click one to see a full result') if examples else None
-                box_mode = gr.Radio(BOX_MODES, value='detector', label='Boxes',
-                                    info='Auto (detector): pretrained COCO detector proposes regions, our CNN '
-                                         'classifies. Auto (sliding window): our CNN only, slower and noisier. '
-                                         'Manual: click two corners per box.')
-                with gr.Row():
-                    t_lanes = gr.Checkbox(True, label='Lanes', min_width=80)
-                    t_objects = gr.Checkbox(True, label='Objects', min_width=80)
-                    t_signs = gr.Checkbox(True, label='Signs', min_width=80)
-                    t_cnn = gr.Checkbox(bool(BASE_CFG['lane'].get('patch_filter', True)),
-                                        label='CNN filter', min_width=80)
-                    hide_bg = gr.Checkbox(True, label='Hide background boxes', min_width=80)
-                run_btn = gr.Button('Analyze', variant='primary', size='lg', elem_id='rsa-analyze')
-                status = gr.HTML()
-            with gr.Column(scale=3, min_width=420):
-                prev = gr.Image(label='Your image (yellow = road area used for lanes; in Manual mode click two '
-                                'opposite corners to add a box)', interactive=False, height=360, buttons=[])
-                with gr.Row():
-                    boxes_df = gr.Dataframe(headers=BOX_HEADERS, datatype='number', column_count=4,
-                                            value=boxes_frame([]), interactive=True, max_height=160,
-                                            label='Boxes, px in the normalized 1280x720 frame (auto boxes land '
-                                                  'here; edit them and switch to Manual to reuse)', scale=4)
-                    clear_btn = gr.Button('Clear boxes', size='sm', scale=1, min_width=90)
+        with gr.Tabs():
+            with gr.Tab('Image'):
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=2, min_width=320):
+                        upload = gr.Image(type='filepath', image_mode=None, sources=['upload', 'clipboard'],
+                                          label='Road photo (drag and drop; analysis starts at once)', height=230)
+                        with gr.Row():
+                            rot_l = gr.Button('Rotate left 90°', size='sm')
+                            rot_r = gr.Button('Rotate right 90°', size='sm')
+                        ex = gr.Examples(examples=[[p] for p in examples], inputs=[upload],
+                                         label='Examples: click one to see a full result') if examples else None
+                        box_mode = gr.Radio(BOX_MODES, value='detector', label='Boxes',
+                                            info='Auto (detector): pretrained COCO detector proposes regions, our CNN '
+                                                 'classifies. Auto (sliding window): our CNN only, slower and noisier. '
+                                                 'Manual: click two corners per box.')
+                        with gr.Row():
+                            t_lanes = gr.Checkbox(True, label='Lanes', min_width=80)
+                            t_objects = gr.Checkbox(True, label='Objects', min_width=80)
+                            t_signs = gr.Checkbox(True, label='Signs', min_width=80)
+                            t_cnn = gr.Checkbox(bool(BASE_CFG['lane'].get('patch_filter', True)),
+                                                label='CNN filter', min_width=80)
+                            hide_bg = gr.Checkbox(True, label='Hide background boxes', min_width=80)
+                        run_btn = gr.Button('Analyze', variant='primary', size='lg', elem_id='rsa-analyze')
+                        status = gr.HTML()
+                    with gr.Column(scale=3, min_width=420):
+                        prev = gr.Image(label='Your image (yellow = road area used for lanes; in Manual mode click two '
+                                        'opposite corners to add a box)', interactive=False, height=360, buttons=[])
+                        with gr.Row():
+                            boxes_df = gr.Dataframe(headers=BOX_HEADERS, datatype='number', column_count=4,
+                                                    value=boxes_frame([]), interactive=True, max_height=160,
+                                                    label='Boxes, px in the normalized 1280x720 frame (auto boxes land '
+                                                          'here; edit them and switch to Manual to reuse)', scale=4)
+                            clear_btn = gr.Button('Clear boxes', size='sm', scale=1, min_width=90)
 
-        overlay = gr.Image(label='Result', interactive=False, height=560)
-        with gr.Row(equal_height=False):
-            topview = gr.Image(label="Bird's-eye view (arbitrary scale)", interactive=False, height=420, scale=2)
-            with gr.Column(scale=3):
-                with gr.Tabs():
-                    with gr.Tab('Boxes'):
-                        box_out = gr.Dataframe(interactive=False, max_height=360)
-                    with gr.Tab('Signs'):
-                        sign_out = gr.Dataframe(interactive=False, max_height=360)
-                    with gr.Tab('Timings'):
-                        time_out = gr.Dataframe(interactive=False, max_height=360)
-                    with gr.Tab('Downloads'):
-                        files_out = gr.File(label='Geometry JSON and predictions CSV', file_count='multiple')
+                overlay = gr.Image(label='Result', interactive=False, height=560)
+                with gr.Row(equal_height=False):
+                    topview = gr.Image(label="Bird's-eye view (arbitrary scale)", interactive=False, height=420, scale=2)
+                    with gr.Column(scale=3):
+                        with gr.Tabs():
+                            with gr.Tab('Boxes'):
+                                box_out = gr.Dataframe(interactive=False, max_height=360)
+                                gr.Markdown('Click a row to explain it with Grad-CAM (Explain tab). Distances '
+                                            'are metres only for the calibrated TuSimple camera.',
+                                            elem_classes='rsa-time')
+                            with gr.Tab('Explain (Grad-CAM)', id='explain'):
+                                explain_dd = gr.Dropdown(choices=[], value=None, label='Explain box',
+                                                         info='Which classified box to explain')
+                                gc_img = gr.Image(label='Grad-CAM of our object CNN', show_label=False,
+                                                  interactive=False, height=300, buttons=[])
+                                gc_cap = gr.Markdown()
+                            with gr.Tab('Signs'):
+                                sign_out = gr.Dataframe(interactive=False, max_height=360)
+                            with gr.Tab('Timings'):
+                                time_out = gr.Dataframe(interactive=False, max_height=360)
+                            with gr.Tab('Downloads'):
+                                files_out = gr.File(label='Geometry JSON and predictions CSV', file_count='multiple')
 
-        with gr.Accordion('Advanced: automatic boxes', open=False):
-            with gr.Row():
-                det_thr = gr.Slider(0.05, 0.95, value=0.4, step=0.05, label='Detector proposal score threshold')
-                min_side = gr.Slider(8, 64, value=16, step=1, label='Detector min box short side (px)')
-                sw_thr = gr.Slider(0.3, 0.99, value=0.9, step=0.01,
-                                   label='Sliding window: min CNN score (non-background)')
+                with gr.Accordion('Advanced: automatic boxes', open=False):
+                    with gr.Row():
+                        det_thr = gr.Slider(0.05, 0.95, value=0.4, step=0.05, label='Detector proposal score threshold')
+                        min_side = gr.Slider(8, 64, value=16, step=1, label='Detector min box short side (px)')
+                        sw_thr = gr.Slider(0.3, 0.99, value=0.9, step=0.01,
+                                           label='Sliding window: min CNN score (non-background)')
 
-        with gr.Accordion('Advanced: road geometry', open=False):
-            gr.Markdown('Lanes are found inside the yellow trapezoid and mapped to the top view. Its sides pass '
-                        'through the vanishing point (magenta cross). Defaults reproduce the TuSimple camera; '
-                        'when they do not give both lanes, Analyze tries the **Auto-estimate** camera once by '
-                        'itself. You can also drag the sliders until the sides follow the lane lines.')
-            with gr.Row():
-                s_vpx = gr.Slider(-640, 1920, value=round(DEFAULT_PARAMS['vp_x'], 1), step=1, label='Vanishing point x')
-                s_vpy = gr.Slider(-360, 700, value=round(DEFAULT_PARAMS['vp_y'], 1), step=1, label='Horizon y (vanishing point y)')
-                s_top = gr.Slider(0, 715, value=round(DEFAULT_PARAMS['top_y'], 1), step=1, label='Top row y')
-            with gr.Row():
-                s_bot = gr.Slider(100, 720, value=round(DEFAULT_PARAMS['bottom_y'], 1), step=1, label='Bottom row y')
-                s_bcx = gr.Slider(-640, 1920, value=round(DEFAULT_PARAMS['bottom_cx'], 1), step=1, label='Bottom center x')
-                s_bw = gr.Slider(100, 4000, value=round(DEFAULT_PARAMS['bottom_w'], 1), step=1, label='Bottom width')
-            geo_note = gr.Markdown(geometry_note(DEFAULT_PARAMS))
-            with gr.Row():
-                auto_btn = gr.Button('Auto-estimate vanishing point', variant='secondary')
-                reset_btn = gr.Button('Reset to TuSimple camera')
-                save_btn = gr.Button('Save camera YAML (configs/camera_custom.yaml)')
-            geo_msg = gr.HTML()
-            with gr.Row():
-                norm_mode = gr.Radio([('Center crop to 16:9', 'crop'), ('Pad to 16:9', 'pad')], value='crop',
-                                     label='Fit photo to 1280x720 (crop avoids black bars that look like edges)')
-                device = gr.Dropdown(['cpu', 'auto', 'mps'], value='cpu', label='Inference device',
-                                     info='cpu keeps the GPU free for training; the detector takes a few s on cpu')
-            with gr.Row():
-                cfg_path = gr.Textbox(os.path.relpath(DEFAULT_CONFIG, ROOT), label='Pipeline config')
-                lane_w = gr.Textbox(lane_w0, label='Lane CNN weights')
-                obj_w = gr.Textbox(obj_w0, label='Object CNN weights')
-                refs_dir = gr.Textbox(refs0, label='Sign reference folder')
+                with gr.Accordion('Advanced: road geometry', open=False):
+                    gr.Markdown('Lanes are found inside the yellow trapezoid and mapped to the top view. Its sides pass '
+                                'through the vanishing point (magenta cross). Defaults reproduce the TuSimple camera; '
+                                'when they do not give both lanes, Analyze tries the **Auto-estimate** camera once by '
+                                'itself. You can also drag the sliders until the sides follow the lane lines.')
+                    with gr.Row():
+                        s_vpx = gr.Slider(-640, 1920, value=round(DEFAULT_PARAMS['vp_x'], 1), step=1, label='Vanishing point x')
+                        s_vpy = gr.Slider(-360, 700, value=round(DEFAULT_PARAMS['vp_y'], 1), step=1, label='Horizon y (vanishing point y)')
+                        s_top = gr.Slider(0, 715, value=round(DEFAULT_PARAMS['top_y'], 1), step=1, label='Top row y')
+                    with gr.Row():
+                        s_bot = gr.Slider(100, 720, value=round(DEFAULT_PARAMS['bottom_y'], 1), step=1, label='Bottom row y')
+                        s_bcx = gr.Slider(-640, 1920, value=round(DEFAULT_PARAMS['bottom_cx'], 1), step=1, label='Bottom center x')
+                        s_bw = gr.Slider(100, 4000, value=round(DEFAULT_PARAMS['bottom_w'], 1), step=1, label='Bottom width')
+                    geo_note = gr.Markdown(geometry_note(DEFAULT_PARAMS))
+                    with gr.Row():
+                        auto_btn = gr.Button('Auto-estimate vanishing point', variant='secondary')
+                        reset_btn = gr.Button('Reset to TuSimple camera')
+                        save_btn = gr.Button('Save camera YAML (configs/camera_custom.yaml)')
+                    geo_msg = gr.HTML()
+                    with gr.Row():
+                        norm_mode = gr.Radio([('Center crop to 16:9', 'crop'), ('Pad to 16:9', 'pad')], value='crop',
+                                             label='Fit photo to 1280x720 (crop avoids black bars that look like edges)')
+                        device = gr.Dropdown(['cpu', 'auto', 'mps'], value='cpu', label='Inference device',
+                                             info='cpu keeps the GPU free for training; the detector takes a few s on cpu')
+                    with gr.Row():
+                        cfg_path = gr.Textbox(os.path.relpath(DEFAULT_CONFIG, ROOT), label='Pipeline config')
+                        lane_w = gr.Textbox(lane_w0, label='Lane CNN weights')
+                        obj_w = gr.Textbox(obj_w0, label='Object CNN weights')
+                        refs_dir = gr.Textbox(refs0, label='Sign reference folder')
 
-        with gr.Accordion('Show pipeline stages', open=False):
-            show_stages = gr.Checkbox(False, label='Compute stages on Analyze (one extra lane pass)')
-            with gr.Row():
-                st_cand = gr.Image(label='1. Candidate pixels (image frame)', interactive=False)
-                st_top = gr.Image(label='2. Top-view candidates before CNN filter', interactive=False)
-            with gr.Row():
-                st_filt = gr.Image(label='3. After CNN patch filter', interactive=False)
-                st_score = gr.Image(label='4. Patch score map (blue 0, red 1, gray unscored)', interactive=False)
+                with gr.Accordion('Show pipeline stages', open=False):
+                    show_stages = gr.Checkbox(False, label='Compute stages on Analyze (one extra lane pass)')
+                    with gr.Row():
+                        st_cand = gr.Image(label='1. Candidate pixels (image frame)', interactive=False)
+                        st_top = gr.Image(label='2. Top-view candidates before CNN filter', interactive=False)
+                    with gr.Row():
+                        st_filt = gr.Image(label='3. After CNN patch filter', interactive=False)
+                        st_score = gr.Image(label='4. Patch score map (blue 0, red 1, gray unscored)', interactive=False)
+
+
+            with gr.Tab('Video'):
+                gr.Markdown('Drop a dash-cam video (mp4 or mov, phone clips too). Every frame gets lanes, tracked '
+                            'vehicles (track id, class from our CNN, calibrated probability) and the lane '
+                            'departure banner; processing starts on upload.')
+                with gr.Row(equal_height=False):
+                    with gr.Column(scale=2, min_width=320):
+                        v_in = gr.Video(sources=['upload'], include_audio=True, format=None,
+                                        label='Video (drag and drop)', height=260)
+                        with gr.Row():
+                            v_rot = gr.Radio(ROTATIONS, value=0, label='Rotation (sideways phone clips)')
+                        v_btn = gr.Button('Process video', variant='primary', size='lg')
+                        with gr.Accordion('Video settings', open=False):
+                            v_every = gr.Slider(1, 20, value=int(BASE_CFG['video']['propose_every']), step=1,
+                                                label='Vehicle proposals every N frames (tracking fills the gaps)')
+                            v_max = gr.Slider(20, 2000, value=300, step=10, label='Max frames to process')
+                            v_note = gr.Markdown(video_time_note(300), elem_classes='rsa-time')
+                            v_prop = gr.Radio([('Detector (COCO proposals)', 'detector'),
+                                               ('Sliding window (our CNN only)', 'sliding')],
+                                              value=BASE_CFG['video']['proposer'], label='Proposer')
+                            v_fit = gr.Radio(FITS, value='auto', label='Fit frames to 1280x720',
+                                             info='Letterbox keeps the whole frame (portrait clips); crop keeps '
+                                                  'the TuSimple scale for 16:9 dash-cam footage')
+                            with gr.Row():
+                                v_signs = gr.Checkbox(True, label='Signs (SIFT, per frame, untracked)')
+                                v_sign_every = gr.Slider(1, 60, value=10, step=1, label='Sign search every K frames')
+                            v_dist = gr.Checkbox(True, label='Distances in metres (TuSimple-size footage only)')
+                        v_status = gr.HTML()
+                    with gr.Column(scale=3, min_width=420):
+                        v_out = gr.Video(label='Annotated video', interactive=False, height=420, format=None)
+                        with gr.Tabs():
+                            with gr.Tab('Tracks'):
+                                v_tracks = gr.Dataframe(interactive=False, max_height=300)
+                            with gr.Tab('Downloads'):
+                                v_files = gr.File(label='Tracks CSV and frames CSV', file_count='multiple')
 
         sliders = [s_vpx, s_vpy, s_top, s_bot, s_bcx, s_bw]
         toggles = [t_lanes, t_objects, t_signs, t_cnn, show_stages]
@@ -700,20 +1228,20 @@ def build_ui():
         auto = [box_mode, hide_bg, det_thr, sw_thr, min_side]
         stage_panels = [st_cand, st_top, st_filt, st_score]
         results = [overlay, topview, status, box_out, sign_out, time_out, files_out, *stage_panels,
-                   boxes_df, prev, cam_state]
-        analyze_inputs = [img_state, boxes_df, *toggles, *settings, *auto, *sliders]
+                   boxes_df, prev, cam_state, explain_dd, gc_img, gc_cap, explain_state]
+        analyze_inputs = [img_state, src_state, boxes_df, *toggles, *settings, *auto, *sliders]
 
         # One drop = full result: the upload handler normalizes, then Analyze runs on its own.
-        load_outs = [img_state, click_state, boxes_df, prev, status]
+        load_outs = [img_state, click_state, boxes_df, prev, status, src_state]
         load_ins = [upload, norm_mode, rot_state, *sliders]
         # A new photo starts unrotated; the rotate buttons turn it and re-run everything.
         upload.upload(lambda: 0, None, rot_state).then(on_upload, load_ins, load_outs
-                                                       ).then(analyze, analyze_inputs, results)
-        norm_mode.change(on_upload, load_ins, load_outs).then(analyze, analyze_inputs, results)
+                                                       ).then(analyze_ui, analyze_inputs, results)
+        norm_mode.change(on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
         rot_l.click(lambda r: (r - 90) % 360, rot_state, rot_state).then(
-            on_upload, load_ins, load_outs).then(analyze, analyze_inputs, results)
+            on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
         rot_r.click(lambda r: (r + 90) % 360, rot_state, rot_state).then(
-            on_upload, load_ins, load_outs).then(analyze, analyze_inputs, results)
+            on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
         for s in sliders:
             s.change(on_redraw, [img_state, click_state, boxes_df, *sliders], [prev, geo_note], show_progress='hidden')
         boxes_df.input(on_redraw, [img_state, click_state, boxes_df, *sliders], [prev, geo_note], show_progress='hidden')
@@ -722,17 +1250,30 @@ def build_ui():
         auto_btn.click(on_auto, [img_state, *sliders], [*sliders, geo_msg])
         reset_btn.click(on_reset_camera, None, sliders)
         save_btn.click(on_save_camera, sliders, geo_msg)
-        run_btn.click(analyze, analyze_inputs, results)
+        run_btn.click(analyze_ui, analyze_inputs, results)
         # Changing what is shown re-runs Analyze (detector proposals are cached per image, so cheap).
-        box_mode.input(analyze, analyze_inputs, results)
-        hide_bg.input(analyze, analyze_inputs, results)
+        box_mode.input(analyze_ui, analyze_inputs, results)
+        hide_bg.input(analyze_ui, analyze_inputs, results)
         show_stages.input(on_stages, [img_state, show_stages, cam_state, cfg_path, lane_w, obj_w, device, *sliders],
                           stage_panels)
 
         if ex is not None:
             # Wire the example click ourselves so the handler also receives the toggles and settings.
             ex.load_input_event.then(lambda: 0, None, rot_state).then(load_example, [upload, norm_mode, *toggles, *settings, *auto, *sliders],
-                                     [img_state, click_state, *results])
+                                     [img_state, click_state, src_state, *results])
+
+        # Grad-CAM: a click on a result row or a pick in the dropdown explains that box.
+        box_out.select(on_box_select, [img_state, explain_state, obj_w], [explain_dd, gc_img, gc_cap])
+        explain_dd.input(on_explain, [img_state, explain_state, explain_dd, obj_w], [gc_img, gc_cap])
+
+        # Video: upload or button runs everything; settings only update the time note.
+        v_ins = [v_in, v_every, v_max, v_prop, v_rot, v_fit, v_signs, v_sign_every, v_dist,
+                 cfg_path, lane_w, obj_w, refs_dir]
+        v_outs = [v_out, v_files, v_status, v_tracks]
+        v_in.upload(on_video, v_ins, v_outs)
+        v_btn.click(on_video, v_ins, v_outs)
+        for c in (v_max, v_signs, v_sign_every):
+            c.change(video_time_note, [v_max, v_signs, v_sign_every], v_note, show_progress='hidden')
     return demo
 
 

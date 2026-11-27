@@ -185,17 +185,6 @@ def test_classification_keeps_absent_class(tmp_path):
     assert paths[1].endswith('cm_rownorm.png')
 
 
-def test_binary_patch_metrics():
-    y = [1, 1, 1, 0, 0, 0]
-    s = [0.9, 0.6, 0.4, 0.7, 0.2, 0.1]
-    m = ev.binary_patch_metrics(y, s, threshold=0.5)
-    assert (m['tp'], m['fp'], m['fn'], m['tn']) == (2, 1, 1, 2)
-    assert m['precision'] == pytest.approx(2 / 3) and m['recall'] == pytest.approx(2 / 3)
-    assert m['f1'] == pytest.approx(2 / 3)
-
-
-# ----------------------------------------------------------------------------- tables
-
 def test_per_tag_table_counts_and_order():
     df = pd.DataFrame({'tag': ['night', 'easy', 'zz', None, 'shadow', 'easy', 'night'],
                        'mae': [1, 2, 3, 4, 5, NAN, 7],
@@ -227,19 +216,6 @@ def _e4_df():
     return pd.DataFrame(rows)
 
 
-def test_sign_summary():
-    t = ev.sign_summary(_e4_df())
-    a_strong = t[(t['model'] == 'affine') & (t['strength'] == 'strong')].iloc[0]
-    assert a_strong['n_trials'] == 2 and a_strong['success_rate'] == 0.5
-    assert a_strong['err_median'] == 12 and a_strong['n_err'] == 1
-    assert np.isinf(a_strong['err_median_all'])
-    h_mild = t[(t['model'] == 'homography') & (t['strength'] == 'mild')].iloc[0]
-    assert h_mild['err_mean'] == 2.5 and h_mild['success_rate'] == 1.0
-    # success threshold makes a matched-but-poor trial count as a failure
-    t5 = ev.sign_summary(_e4_df(), success_px=6)
-    assert t5[(t5['model'] == 'affine') & (t5['strength'] == 'mild')]['success_rate'].iloc[0] == 0.5
-
-
 def test_sign_paired_comparison():
     r = ev.sign_paired_comparison(_e4_df(), statistic=np.mean, n_resamples=500)
     c = r['all']['counts']
@@ -268,3 +244,26 @@ def test_markdown_and_json(tmp_path):
                   'e': np.array([1, 2]), 'f': np.bool_(True)}, p)
     with open(p) as f:
         assert json.load(f) == {'a': 1.5, 'b': 2, 'c': None, 'd': 'inf', 'e': [1, 2], 'f': True}
+
+
+def test_mcnemar_exact_hand_case():
+    from rsa.evaluate import mcnemar_exact
+    a = np.array([1, 1, 0, 0, 1, 1, 1, 1], bool)
+    b = np.array([1, 0, 1, 1, 1, 1, 1, 1], bool)
+    r = mcnemar_exact(a, b)
+    assert r['n01_a_wrong_b_right'] == 2 and r['n10_a_right_b_wrong'] == 1
+    assert abs(r['p_value'] - 1.0) < 1e-12          # 2 vs 1 discordant: binomial two-sided p = 1
+    assert mcnemar_exact(a, a)['p_value'] == 1.0
+
+
+def test_mcnemar_exact_strong_case():
+    from rsa.evaluate import mcnemar_exact
+    a = np.zeros(20, bool)
+    b = np.ones(20, bool)
+    assert mcnemar_exact(a, b)['p_value'] < 1e-5      # 20 vs 0 discordant: p = 2 * 0.5**20
+
+
+def test_paired_seed_test():
+    from rsa.evaluate import paired_seed_test
+    r = paired_seed_test([0.70, 0.72, 0.71], [0.75, 0.78, 0.76])
+    assert r['n_seeds'] == 3 and abs(r['mean_diff'] - 0.0533333) < 1e-6 and r['p_value_ttest_rel'] < 0.05

@@ -69,7 +69,7 @@ def test_analyze_non_16_9_photos_fills_every_output(wh, mode, tmp_path):
     import cv2
     p = str(tmp_path / 'photo.jpg')
     cv2.imwrite(p, _photo(*wh))
-    img, msg = app.load_image(p, 'crop')
+    img, msg, _ = app.load_image_wh(p, 'crop')
     assert img.shape == (720, 1280, 3)
     out = app.analyze(img, app.boxes_frame([(100, 400, 80, 60)]), True, True, True, True, True, *SETTINGS,
                       mode, True, 0.4, 0.9, 16, *VALS)

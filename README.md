@@ -68,7 +68,7 @@ silently reused.
 ```bash
 python main.py predict --config configs/demo.yaml \
     --images path/to/images_or_folder --boxes boxes.csv --out runs/predict_x \
-    [--lane-weights runs/lane_cnn_s0/best.pt] [--object-weights runs/object_cnn_aug_s0/best.pt] \
+    [--lane-weights runs/lane_cnn_s0/best.pt] [--object-weights runs/object_cnn_noaug_s0/best.pt] \
     [--refs annotations/ref_signs] [--stub]
 ```
 
