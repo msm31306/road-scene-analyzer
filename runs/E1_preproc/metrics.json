@@ -1,0 +1,49 @@
+{
+  "name": "E1_preproc",
+  "hardware": "macOS-27.0-arm64-arm-64bit | arm | python 3.11.18 | torch 2.15.0 device mps",
+  "split": "tusimple val",
+  "tol_px": 5.0,
+  "settings": [
+    {
+      "setting": "gray+gaussian",
+      "precision": 0.5979486150196239,
+      "recall": 0.4123276293907159,
+      "recall_marking": 0.9574767151555061,
+      "n_with_gt": 560,
+      "valid_fraction": 0.9196428571428571,
+      "mae_valid": 15.909936910257711,
+      "mae_penalized": 30.4518599563883
+    },
+    {
+      "setting": "gray+bilateral",
+      "precision": 0.756871816963996,
+      "recall": 0.3348882390041918,
+      "recall_marking": 0.9031111007941923,
+      "n_with_gt": 560,
+      "valid_fraction": 0.8464285714285714,
+      "mae_valid": 11.06348149692731,
+      "mae_penalized": 38.17217154309513
+    },
+    {
+      "setting": "hsv+gaussian",
+      "precision": 0.5775699019979831,
+      "recall": 0.4221039205941185,
+      "recall_marking": 0.9628108336606579,
+      "n_with_gt": 560,
+      "valid_fraction": 0.9142857142857143,
+      "mae_valid": 16.126388027931558,
+      "mae_penalized": 31.36805719035047
+    },
+    {
+      "setting": "hsv+bilateral",
+      "precision": 0.7372109801307062,
+      "recall": 0.34748184427641826,
+      "recall_marking": 0.9138538639677607,
+      "n_with_gt": 560,
+      "valid_fraction": 0.85,
+      "mae_valid": 11.805829997947264,
+      "mae_penalized": 38.546301312076835
+    }
+  ],
+  "note": "choose on validation; copy lane.color / lane.filter of the chosen row into the configs"
+}

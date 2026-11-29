@@ -1,0 +1,225 @@
+# E10: sparse optical flow for video input (rsa/flow.py): Shi-Tomasi + pyramidal LK + forward-backward check,
+# ego-motion homography (RANSAC), residual flow inside / outside tracked vehicle boxes, tracking failures.
+# Complete copy of E9.yaml (all blocks unchanged, unused by E10 except camera, splits, video.track, bootstrap) plus
+# video.flow_arrows (default false) and the `flow` block. Evaluation: (1) synthetic sequences = real TuSimple frames
+# warped by known homographies (exact GT), (2) forward-backward statistics on rule-chosen real clips, (3) manually
+# clicked points (tools/label_points.py -> annotations/flow_points/<clip>.json), "pending manual labels" until they exist.
+# Run: .venv/bin/python main.py exp configs/E10.yaml   (or: python -c "import yaml; from rsa import flow; flow.run_e10(yaml.safe_load(open('configs/E10.yaml')))")
+name: E10
+seed: 0
+device: auto
+paths:
+  tusimple_root: data/tusimple
+  tusimple_train_labels: [label_data_0313.json, label_data_0531.json, label_data_0601.json]
+  tusimple_test_labels: [test_label.json]
+  bdd_images: data/bdd100k/images/100k
+  bdd_labels: {train: data/bdd100k/labels/det_20/det_train.json, val: data/bdd100k/labels/det_20/det_val.json}
+  refs: annotations/ref_signs
+  tusimple_boxes: annotations/tusimple_boxes.csv
+  sign_corners: annotations/sign_corners.json
+  cache: cache
+  splits: splits
+  runs: runs
+  lane_weights: runs/lane_cnn_s0/best.pt
+  object_weights: runs/object_cnn_noaug_s0/best.pt   # E3: no-aug >= aug; E5: + val-tuned logit bias (bias.json)
+camera: configs/camera_tusimple.yaml
+eval_rows: [430, 470, 510, 550, 590, 630, 670, 710]
+
+lane:
+  color: hsv            # gray | hsv
+  filter: gaussian      # gaussian | bilateral
+  gaussian_ksize: 5
+  bilateral: {d: 9, sigma_color: 75, sigma_space: 75}
+  gray_thresh: 180      # gray mode: bright pixel threshold
+  hsv_white: {s_max: 40, v_min: 180}
+  hsv_yellow: {h_min: 15, h_max: 35, s_min: 80, v_min: 100}
+  tophat: {ksize: 15, thresh: 20}
+  edge: sobel           # sobel | canny
+  sobel: {ksize: 3, thresh: 40}
+  canny: {low: 50, high: 150}
+  edge_dilate: 15       # dilate edge map so marking interiors survive the AND with color (5 lost the interior of ~20 px wide near-field paint)
+  patch_filter: true   # E7: the cnn arms (hard CNN patch filter), as the final E1 / E1b arm
+  patch: {size: 32, stride: 16, min_candidates: 20, threshold: 0.95, keep_unscored: true}  # keep_unscored: pixels in no scored cell are kept, so an all-ones scorer is an exact identity
+  patch_filter_mode: hard  # hard: keep pixel iff max covering-cell P(lane) > patch.threshold | soft: P(lane)**gamma is evidence weight (lanes.soft_weights)
+  soft: {unscored_weight: 1.0, min_weight: 0.0, gamma: 2}  # soft mode only; tuned on TuSimple val (main.py tune, step 3, 2026-11-26)
+  fit:
+    hist_frac: 0.5      # bottom fraction of the top view used for the column histogram
+    peak_distance: 150  # min lane spacing in top-view px (find_peaks distance)
+    peak_min_height: 10 # min column count for a peak
+    max_peak_width: 40  # max peak width (top-view px, at half prominence): paint is narrow, cracks / shadow edges spread wide
+    expected_x: [142.2, 497.8]  # prior: median train ego boundaries in the top view (camera_tusimple: 0.4/1.8 and 1.4/1.8 of 640 px); null = nearest-to-centre rule
+    window: 40          # +- px around a peak collected for RANSAC
+    residual_threshold: 8.0   # tuned on TuSimple val (full set, with expected_x prior, 2026-11-26)
+    max_trials: 200
+    min_inliers: 100         # tuned on TuSimple val (full set, with expected_x prior, 2026-11-26)
+    min_ratio: 0.3
+    model: line              # line: x = a*y + b | quadratic: x = a*y^2 + b*y + c (top view)
+    quad_max_abs_a: 7.5e-05  # quadratic only: |a| cap; bend from the chord over the 720-row top view = |a|*720^2/4 (7.5e-5 ~ 10 px); above it -> line fallback. Tuned on val (main.py tune --steps 45, 2026-11-26)
+    quad_min_span: 0.3       # quadratic only: inlier rows must span >= this fraction of the top-view height, else line fallback. Tuned on val
+  temporal: {q: 4.0, r: 16.0, gate_px: 20.0, reacq_k: 3, reacq_tol: 0.25, max_miss: 5}  # temporal lane arms only (lanes.sequence_step): Kalman process / measurement noise (px^2), bottom-x gate (px), lane-change re-acquire after k frames within tol x lane width, drop a side after max_miss misses. q, gate_px, reacq_k tuned on val (2026-11-26)
+
+patches:                # lane patch export (data.lane_patches)
+  label_thickness: 10
+  min_marking_pixels: 15  # k: top-hat bright pixels required for a positive cell
+  neg_per_image: 60
+  hard_neg_frac: 0.3
+  stride: 32
+  max_pos_per_image: 30   # cap positives per frame (cache size, balance)
+
+splits:                 # TuSimple split grouping (data.tusimple_groups)
+  block_size: 20        # consecutive clips of one drive folder per group; verify against real clip names
+
+object:
+  classes: [background, car, bus, motorcycle]
+  crop: 64
+  pad: 0.10
+  min_short_side: 24
+  car_cap: 3000
+  background_per_image: 1
+  hard_bg_per_image: 1      # crops centered on traffic signs / lights (hard negatives)
+
+sign:
+  model: homography     # homography | affine
+  nfeatures: 2000
+  ratio: 0.75
+  ransac_thresh: 5.0
+  min_inliers: 10
+  e4: {n_per_ref: 10, strengths: [mild, strong]}
+  success_norm: 0.03    # success = matched AND mean corner error / true sign diagonal < this; 3% of the diagonal (~11 px on a 300x200 sign) is an outline that visibly sits on the sign, and is size independent so it transfers to real photos
+  success_px: 10.0      # same in absolute px (scene frame), kept for comparison only
+  max_ref_side: 600     # load_references downscales larger reference photos (speed, scale match with road scenes)
+
+# patience 30 = no early stop: the cosine LR schedule assumes the full run. With patience 5 the object CNN
+# stopped at epoch ~9 while LR was still high and val F1 swung +-0.1 between epochs (seen 2026-11-25).
+train:                  # used by models trained inside this experiment
+  lane_cnn: {model: lane_cnn, data: lane_patches, epochs: 30, batch: 128, lr: 0.001, weight_decay: 0.0001, patience: 30, augment: false, seed: 0}
+
+# E9 arms (rsa/gradcam.py): maps compared by deletion / insertion AUC on the same crops and target class.
+# Paired CIs: gradcam - each other arm, per crop.
+arms:
+  - {name: gradcam, map: gradcam}
+  - {name: centre, map: centre}                  # centre Gaussian prior (crops are object centred)
+  - {name: random, map: random}                  # uniform random map, seeded
+  - {name: gradcam_randinit, map: gradcam_randinit}  # Grad-CAM of a randomly initialised copy (Adebayo et al. 2018)
+
+bootstrap: {n_resamples: 10000, confidence: 0.95}
+
+# Validation-only tuning grids (python main.py tune). Defaults first: ties keep the earlier entry.
+tune: {residual_threshold: [8.0, 4.0, 12.0], min_inliers: [50, 30, 100], patch_threshold: [0.5, 0.3, 0.4, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95], valid_tol: 0.02}
+preproc: {colors: [gray, hsv], filters: [gaussian, bilateral], tol_px: 5.0}
+
+# Lane-departure warning (rsa/ldw.py). Offset = camera_x - ego-lane centre at image row row_y (px), > 0 = right.
+ldw:
+  row_y: 710            # image row of the offset = bottom row of the top view (camera_tusimple src bottom)
+  camera_x: 640         # ASSUMPTION: camera on the vehicle centre line, so the image centre column is the vehicle centre
+  lane_width_m: 3.7     # ASSUMPTION: lane width (US interstate 12 ft = 3.66 m); metres = px * lane_width_m / calibrated lane width px
+  gt_max_extrap_px: 160 # GT: lane x at row_y from a line through the lowest 5 labeled samples, only if they reach within 160 rows
+  crossing_frac: 0.3333 # |GT offset| >= 1/3 lane width (1.23 m): the outer wheel is over the line (lane change / crossing); reported as a subset
+  threshold_m: 0.5      # warn when |offset| > threshold_m; picked on val (runs/E7/tuned.yaml, 2026-11-26); null = use the val choice of the run
+  k_hyst: 3             # hysteresis frames for cnn_hyst (on after k frames above, off after k frames below); picked on val
+  k_temporal: 2         # hysteresis frames for cnn_temporal; picked on val
+  tune: {threshold_m: [0.3, 0.35, 0.4, 0.45, 0.5, 0.6], k: [1, 2, 3, 4, 5], min_gt_pos: 20, max_gt_frac: 0.25}  # val only; eligible thresholds have >= min_gt_pos val GT warnings (F1 on a handful is noise) and <= max_gt_frac of val frames warned (a warning must be the exception; max_gt_frac added after the first val grid showed 0.3 m warns on 48% of val frames)
+
+# Video mode (rsa/video.py run_video, rsa/tracking.py). Lanes: E1b tracker (cnn + temporal). Objects: proposals
+# every propose_every frames, our object CNN (logit_bias + temperature 'auto') gives calibrated probabilities,
+# SORT-style tracking (IoU + Hungarian, constant-velocity Kalman per track) bridges the frames in between.
+video:
+  proposer: detector      # detector (COCO Faster R-CNN, proposals only) | sliding (our CNN only, slow and noisy)
+  propose_every: 5        # run the proposer on every Nth frame (1 = every frame); tracks are predicted in between
+  device: auto            # proposer device (auto = mps on the M3)
+  det_score_thr: 0.4      # same defaults as the GUI
+  det_min_side: 16
+  sw_score_thr: 0.9
+  fps: 20                 # for frame folders (TuSimple clips are 20 fps); video files keep their own fps
+  fourcc: mp4v
+  max_frames: null        # cap on frames read (null = all)
+  ldw: true               # draw the lane-departure offset and warning
+  flow_arrows: false      # E10: draw sparse LK flow arrows (rsa.flow, flow block below) in run_video output; off = E7 behaviour
+  track: {iou_thr: 0.3, max_age: 10, min_hits: 2, q_pos: 1.0, q_vel: 0.01, r: 10.0}  # max_age > propose_every so tracks survive the gaps
+  proxy: {split: test, every: 100, propose_every: 1}  # proxy stats: every 100th clip of the sorted test split, proposals on every frame
+
+# Monocular distance (rsa/distance.py). Every value marked ASSUMPTION is not measured on our data.
+distance:
+  lane_width_m: 3.7         # ASSUMPTION: US interstate lane 12 ft = 3.66 m, rounded as in ldw.lane_width_m
+  dash_period_m: 12.19      # ASSUMPTION: MUTCD broken line 10 ft dash + 30 ft gap = 40 ft = 12.19 m
+  dash_length_m: 3.05       # ASSUMPTION: 10 ft dash; only compared, never used for scale
+  alt_dash_period_m: [14.63]  # sensitivity only: Caltrans-style 12 ft dash + 36 ft gap = 48 ft
+  principal_point: null     # ASSUMPTION: null = image centre (square pixels, zero skew, no distortion)
+  focal_px: null            # null = f recovered from the metric homography (calib); a number overrides (an ASSUMED f)
+  class_height_m: {car: 1.5, bus: 3.2, motorcycle: 1.4, truck: 3.0}  # ASSUMPTIONS: typical heights (sedan 1.45, SUV 1.7; US transit bus 3.0-3.3; motorcycle WITH rider, as COCO boxes include the rider; truck = pickup 1.9 .. semi 4.1)
+  high_variance_classes: [truck]
+  max_distance_m: 150       # ground points farther than this are flagged outside_ground_plane (1 px = several m there)
+  edge_tol_px: 2.0          # box within this of the image top / bottom = truncated
+  measure:                  # dash-period measurement (fixed on a 150-frame TRAIN sample before the run, never on test)
+    extend_px: 2500         # extended top view: TOP rows -2500..719 (farther road beyond the calibrated band)
+    tophat_ksize: 21        # horizontal top-hat kernel (TOP px); paint is ~14 TOP px wide
+    tophat_thresh: 25       # paint = top-hat > this
+    half_width: 6           # profile = max over +-6 TOP px around the labeled lane line
+    lane_deg: 1             # line fit to the labeled lane points in the extended top view
+    min_run_px: 80          # a dash is >= 80 TOP rows (Botts' dots are ~20)
+    min_runs: 2             # complete dashes required per profile
+    min_frac: 0.05          # paint fraction gates: below = no paint, above = solid line
+    max_frac: 0.6
+    min_ac: 0.2             # autocorrelation peak gate
+    lag_max: 2000           # longest period searched (TOP rows)
+  agree: {min_box_h: 10}    # boxes shorter than this (px) are excluded from the agreement statistics
+  calib:                    # MEASURED by run_e8 on TuSimple TRAIN (runs/E8/calib.yaml, 2026-11-26); used by estimate_distances / build_camera
+    sx_m_per_px: 0.010215   # 3.7 m / 362.2 TOP px (median train ego-lane width)
+    sy_m_per_px: 0.014812   # 12.19 m / 823.0 TOP px (median train dash period)
+
+# Grad-CAM (rsa/gradcam.py). Explained class = the class the GUI shows (argmax after the val-tuned logit bias);
+# deletion / insertion record the GUI's probability (bias, then temperature, then softmax).
+gradcam:
+  device: cpu               # small CNNs; CPU runs repeat exactly (MPS kernels are not bit exact)
+  logit_bias: auto          # as app.get_seams: bias.json next to the weights
+  temperature: auto         # as app.get_seams: temperature.json next to the weights
+  layer_candidates: [features.3.2, features.3, features.2.2]       # ObjectCNN: last-block ReLU 8x8 | last-block pool 4x4 | block-3 ReLU 16x16; val picked features.2.2 (runs/E9/tuned.yaml)
+  lane_layer_candidates: [features.2.2, features.2, features.1.2]  # LaneCNN: last-block ReLU 8x8 | pool 4x4 | block-2 ReLU 16x16; val picked features.2.2
+  centre_sigma_fracs: [0.25, 0.15, 0.35]   # centre baseline sigma / side, picked on val; all tie (curves use only the pixel order, same radial order for any sigma)
+  n_per_class: 125          # object subset: 125 crops per class (500), seed = top-level seed; moto test has 175
+  lane_n_per_class: 250     # lane subset: 250 per class (500)
+  steps: 64                 # deletion / insertion steps (64 px per step on a 64x64 crop, 16 on a 32x32 patch)
+  insert_blur: {ksize: 11, sigma: 5.0}   # insertion start image (Petsiuk et al. use a blurred image; kernel as in their code)
+  randinit_seed: 0          # torch seed of the randomly initialised copy (sanity check)
+  seed_weights: [runs/object_cnn_noaug_s1/best.pt, runs/object_cnn_noaug_s2/best.pt]   # robustness over training seeds
+  lane: true                # also run the LaneCNN part
+  alpha: 0.45               # overlay blend of the colormap
+  panels: {top_k: 3, upscale: 3}   # per true class: 3 most confident correct + 3 most confident wrong test crops
+
+# Optical flow (rsa/flow.py). LK / FB / RANSAC values are the usual OpenCV-sample defaults, fixed before any
+# result and NOT tuned on these clips (there is no flow validation set; the synthetic part is the check).
+flow:
+  features: {max_corners: 500, quality_level: 0.01, min_distance: 10, block_size: 7}   # Shi-Tomasi (cv2.goodFeaturesToTrack)
+  lk: {win_size: 21, max_level: 3, max_iter: 30, eps: 0.01, min_eig_threshold: 0.0001}   # cv2.calcOpticalFlowPyrLK
+  fb_thresh_px: 1.0         # forward-backward check: keep a track if |p0 - backward(forward(p0))| <= this
+  border_px: 4              # a tracked point closer than this to the image edge counts as lost (left the frame)
+  min_tracks: 150           # re-detect corners (away from survivors) when fewer tracks survive
+  # Ego (camera) motion: homography (cv2.findHomography) | affine (estimateAffinePartial2D), RANSAC. region road = fit only on
+  # points >= road_margin_px below horizon_y (the camera yaml vanishing-point row, 227.1 = runs/E8 horizon) and outside vehicle
+  # boxes: two views of a plane are related exactly by a homography; region all = every kept vector (RANSAC then tends to lock
+  # onto the far background). Falls back to all kept vectors if the road has < min_points.
+  ego: {method: homography, ransac_thr_px: 3.0, min_points: 8, region: road, horizon_y: 227.1, road_margin_px: 40}
+  residual_thr_px: 2.0      # |p1 - H p0| above this = motion the camera model does not explain
+  farneback: {pyr_scale: 0.5, levels: 3, winsize: 15, iterations: 3, poly_n: 5, poly_sigma: 1.2}   # dense field, pictures only
+  draw: {arrow_scale: 4.0, residual_scale: 8.0, tip_length: 0.3, n_clip_pictures: 3}   # arrows are drawn scale x the true motion
+  boxes: {score_thr: 0.4, min_side: 16, device: auto}   # COCO detector proposals (region proposer only) + rsa.tracking (video.track)
+  eval: {drift_px: 10.0}    # a tracked point more than this off its true / clicked position counts as failed
+  failures: {large_motion_px: 20.0, blur_frac: 0.6, low_texture_std: 6.0, n_examples: 2}   # rule cascade of classify_failures
+  # Manual labels (tools/label_points.py). Rule fixed before any result: every 278th clip of the sorted TuSimple
+  # test split from the first, 10 clips (2,782 test clips / 10); the same clips give the real-clip statistics.
+  labels: {dir: annotations/flow_points, split: test, every: 278, n_clips: 10, frames: [1, 5, 10, 15, 20], n_points: 8}
+  # Synthetic sequences: frame 1 of every 100th sorted test clip (28 sources) x 5 motions; per-sequence motion drawn
+  # from these ranges (seed = top-level seed). f_px = runs/E8/calib.yaml focal_px (used for the yaw homography K R K^-1).
+  synthetic:
+    split: test
+    every: 100
+    n_clips: null
+    n_frames: 20
+    noise_sigma: 2.0          # Gaussian sensor noise per frame (grey levels)
+    f_px: 1960.8
+    forward_scale: [1.005, 1.02]   # zoom per frame about the vanishing point (bottom row moves 2 to 10 px per frame)
+    fast_forward_scale: [1.03, 1.06]   # bottom row moves 15 to 29 px per frame (highway near field)
+    yaw_deg: [0.1, 0.4]            # yaw per frame, random sign
+    shake_px: 1.5                  # per-frame jitter, translation sigma (px)
+    shake_roll_deg: 0.2            # per-frame jitter, roll sigma
+    motions: [forward, fast_forward, yaw, shake, combined]

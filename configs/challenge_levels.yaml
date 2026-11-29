@@ -1,0 +1,62 @@
+# Challenge levels (easy / moderate / difficult) for tools/challenge_breakdown.py.
+# NOT an experiment config: no runner reads it except that tool, and it changes no model or threshold.
+#
+# FIXED BEFORE SCORING (2026-11-27). The rules and thresholds below were written down before any
+# prediction or per-image error was joined to the levels. They use ground-truth labels and the existing
+# image-statistics tag only, never our predictions. The tool computes the features and assigns levels
+# first, writes them out, and only then merges in the E1 / E1b / E7 / E2 / E3 / E5 / E6 outputs.
+# If any value here is changed after seeing results, say so in the report.
+
+lanes:                       # TuSimple test, frame 20 of each clip (2,782 images)
+  eval_rows: [430, 470, 510, 550, 590, 630, 670, 710]   # same rows as E1 / E1b
+  bottom_rows: [630, 670]                               # "near the bottom": both ego boundaries labeled at these rows
+  # REVISION (2026-11-27, before scoring, from the GT label distribution only): the first version also
+  # required row 710. On test, 1,444 of 5,541 labeled ego boundaries simply end at row 670 (annotators stop
+  # 10-40 px above the image bottom), so 1,651 images failed that test and it measured labeling habit,
+  # not occlusion. Row 710 was dropped. No prediction or error had been read at that point.
+  # Curvature: for each ego boundary with >= 3 GT eval rows, fit a least-squares straight line to the
+  # GT x at the eval rows (image px) and take the max |residual|; the image value is the max over the
+  # two sides. A homography maps straight road lines to straight image lines, so this is exactly the
+  # error a PERFECT straight-line lane model must make on that image (our final arms are line models).
+  # Thresholds in image px: paint is ~0.15 m wide = ~16 px at the far eval row (402 px per 3.7 m lane at
+  # y = 420), so a residual above half a paint width (8 px) means even the best line leaves the paint.
+  # 3 px is at the level of the label rounding / annotation noise: such a road is straight for our purpose.
+  curvature_low_px: 3.0      # <= this: low curvature
+  curvature_high_px: 8.0     # >= this: high curvature (between: medium)
+  # Lane change / crossing: same definition as E7 (configs/E7.yaml ldw.crossing_frac): |GT offset at
+  # row 710| >= 1/3 lane width (1.23 m of 3.7 m). GT offset from the labels (runs/E7/per_image.csv GT columns).
+  crossing_frac: 0.3333
+  lane_width_m: 3.7
+  # Number of labeled lanes is REPORTED as a breakdown but not used in the level: it has no direction
+  # we could defend in advance (2 labeled lanes can mean a narrow road or heavy traffic hiding the
+  # neighbours; 5 can mean a merge or simply a wide road).
+  difficult_tags: [night, faded, occluded]   # faded has n = 13: kept with the hard cases, flagged as small
+  rule: |
+    difficult = tag in difficult_tags OR curvature >= curvature_high_px OR crossing
+                OR fewer than 2 ego boundaries labeled
+    easy      = (not difficult) AND tag == easy AND curvature <= curvature_low_px
+                AND both ego boundaries labeled at every bottom_rows row
+    moderate  = everything else (shadow tag, medium curvature, ego boundaries missing near the bottom)
+  why: |
+    Night / faded paint attack the candidate stage; high curvature attacks the straight-line model; a lane
+    change breaks the calibrated position prior and the Kalman gate (E1b / E7 failure cases, known before
+    this breakdown from the examples in docs/examples 06, 07). One of these alone is enough to be hard.
+    Easy needs all nuisances absent. Shadow and missing near-field labels (usually a car over the line)
+    are milder: they go to moderate.
+
+objects:                     # BDD100K test crops (cache/object_crops_test.npz, 7,731 crops)
+  size_bins_px: [24, 48, 96]    # box SHORT side (original 1280x720 px): small [24, 48), medium [48, 96), large >= 96
+  # 24 = object.min_short_side (no smaller crop exists). The crop is 64 px on the padded LONG side, so a
+  # short side under 48 is typically upsampled or barely kept; >= 96 is always downsampled (detail kept).
+  adverse_weather: [rainy, snowy, foggy]
+  # Challenge factors per crop (bg crops: occluded / truncated do not apply and count as absent):
+  #   low_light = timeofday in {night, dawn/dusk}; adverse = weather in adverse_weather;
+  #   occluded; truncated; small = short side < 48 px
+  rule: |
+    easy      = timeofday == daytime AND zero factors (so also not small)
+    difficult = two or more factors
+    moderate  = everything else (exactly one factor, or zero factors with undefined time of day)
+  why: |
+    Each factor is a known nuisance for a 64 px crop classifier (E5 diagnosis: false motorcycles are dark
+    night cars and cut-off cars; misses are night, blur, heavy occlusion). Factors compound, so a count
+    rule is used instead of hand-picked combinations; it is symmetric and needs no tuning.

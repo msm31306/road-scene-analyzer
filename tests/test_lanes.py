@@ -417,3 +417,159 @@ def test_sustained_shift_is_reacquired_after_k_frames():
     for _ in range(2 * k):
         track, _ = lanes.track_step(track, old, half, cfg, 720, 640)
     assert track['n_reacquired'] == 0
+
+
+# ---------------------------------------------------------------- E1c: lane-change handling (defaults = E1b)
+
+FIXTURE = os.path.join(ROOT, 'tests', 'fixtures', 'e1b_val_clips.json')
+E1B_EQUIV = {'assoc': 'side', 'init_tol': 0.25, 'swap_centre': False, 'swap_margin': 0.0, 'gate_sigma': 0.0,
+             'reacq_mode': 'both_shift', 'implied_side': False, 'width_source': 'calibrated'}
+
+
+def _replay_clip(frames, cfg):
+    """Replay the tracker on cached peaks and side fits (fit_cached keys) of a real clip; frame-20 lanes."""
+    fc = cfg['lane']['fit']
+    track, h, w = lanes.track_new(), 720, 640
+    for fr in frames:
+        if fr is None:
+            track, _ = lanes.track_step(track, {}, {}, cfg, h, w)
+            continue
+        h, w = fr['h'], fr['w']
+        ctx = {'peaks': np.asarray(fr['peaks'], int), 'center': fr['center'], 'h': h, 'w': w}
+        cache = {(p, fc.get('model', 'line'), fc.get('quad_max_abs_a'), fc.get('quad_min_span')):
+                 (((None if ln is None else tuple(ln)), {'reason': why}), 0.0) for p, ln, why in fr['fits']}
+        track, _ = lanes.sequence_step(track, ctx, cfg, cache)
+    return track
+
+
+def _replay_mae(clip, cfg):
+    from rsa import evaluate
+    cam = lanes.load_camera(os.path.join(ROOT, 'configs', 'camera_tusimple.yaml'))
+    track = _replay_clip(clip['frames'], cfg)
+    x = lanes.to_image(lanes.track_lanes(track, cfg, 720), lanes.road_homography(cam)[1], cam['topview_wh'],
+                       cfg['eval_rows'])
+    gt = {s: np.array([np.nan if v is None else v for v in clip['gt'][s]]) for s in ('left', 'right')}
+    r = evaluate.lane_image_summary(x, gt)
+    return r['mae'], r['valid']
+
+
+@pytest.mark.skipif(not os.path.exists(FIXTURE), reason='fixture missing')
+def test_e1b_per_image_output_pinned_on_real_clips():
+    """Six TuSimple val clips (cached peaks and side fits): the E1b config, and the E1b config with every E1c
+    key set to its E1b-equivalent value, both give the published runs/E1b/val cnn_temporal frame-20 MAE and
+    valid flag; the E1c config gives its own (different on the first three clips)."""
+    import json
+    with open(FIXTURE) as f:
+        clips = json.load(f)['clips']
+    with open(os.path.join(ROOT, 'configs', 'E1b.yaml')) as f:
+        e1b = yaml.safe_load(f)
+    with open(os.path.join(ROOT, 'configs', 'E1c.yaml')) as f:
+        e1c = yaml.safe_load(f)
+    equiv = copy.deepcopy(e1b)
+    equiv['lane']['temporal'].update(E1B_EQUIV)
+    assert len(clips) >= 5
+    n_diff = 0
+    for iid, clip in clips.items():
+        for cfg in (e1b, equiv):
+            mae, valid = _replay_mae(clip, cfg)
+            assert valid == clip['e1b_valid'], iid
+            assert np.isclose(mae, clip['e1b_mae'], rtol=0, atol=1e-9), (iid, mae, clip['e1b_mae'])
+        mae, valid = _replay_mae(clip, e1c)
+        assert valid == clip['e1c_valid'] and np.isclose(mae, clip['e1c_mae'], rtol=0, atol=1e-9), iid
+        n_diff += (valid != clip['e1b_valid']) or not np.isclose(mae, clip['e1b_mae'], atol=1e-6)
+    assert n_diff >= 3
+
+
+def test_e1c_configs_keep_e1b_values():
+    """E1c is E1b plus the new lane.temporal keys: every other value is identical (one factor changed)."""
+    with open(os.path.join(ROOT, 'configs', 'E1b.yaml')) as f:
+        e1b = yaml.safe_load(f)
+    with open(os.path.join(ROOT, 'configs', 'E1c.yaml')) as f:
+        e1c = yaml.safe_load(f)
+    assert e1c['name'] == 'E1c'
+    for k in set(e1b) - {'name', 'arms'}:
+        if k != 'lane':
+            assert e1c[k] == e1b[k], k
+    for k in set(e1b['lane']) - {'temporal'}:
+        assert e1c['lane'][k] == e1b['lane'][k], k
+    t = e1c['lane']['temporal']
+    assert {k: t[k] for k in e1b['lane']['temporal']} == e1b['lane']['temporal']
+    assert set(t) - set(e1b['lane']['temporal']) == set(E1B_EQUIV)
+
+
+def _lc_cfg(**t):
+    return temporal_cfg(gate_px=20.0, q=4.0, **t)
+
+
+def _bottom(track, cfg):
+    out = lanes.track_lanes(track, cfg, 720)
+    return {s: None if out[s] is None else float(lanes.lane_x(out[s], [719.0])[0]) for s in ('left', 'right')}
+
+
+def test_nearest_assoc_follows_a_boundary_across_the_centre_and_swap_renames_it():
+    """Lane change to the left: the left boundary drifts 6 px per frame from 260 past the centre (320), the
+    right one leaves the view. With side association the left track cannot take a peak right of the centre;
+    with nearest association it follows it, and swap_centre turns it into the right boundary."""
+    path = [260 + 6 * i for i in range(20)]                       # ends at 374
+    masks = [_top_mask([x] + ([x + 356] if x + 356 < 630 else [])) for x in path]
+    res = {}
+    for name, cfg in (('side', _lc_cfg()), ('nearest', _lc_cfg(assoc='nearest')),
+                      ('swap', _lc_cfg(assoc='nearest', swap_centre=True))):
+        track = lanes.track_new()
+        for m in masks:
+            track, _ = lanes.sequence_step(track, lanes.fit_context(m, cfg), cfg)
+        res[name] = (track, _bottom(track, cfg))
+    assert res['side'][1]['left'] is None or abs(res['side'][1]['left'] - path[-1]) > 20
+    assert abs(res['nearest'][1]['left'] - path[-1]) < 15         # followed (Kalman lag), but still called left
+    tr, b = res['swap']
+    assert tr['n_swapped'] == 1 and b['left'] is None and abs(b['right'] - path[-1]) < 15
+
+
+def test_width_prior_initializes_the_missing_side_only_near_one_lane_width():
+    cfg = _lc_cfg(assoc='nearest', init_tol=0.1)
+    lw = cfg['lane']['fit']['expected_x'][1] - cfg['lane']['fit']['expected_x'][0]
+    for far, ok in ((470 + lw - 300, False), (130 + lw, True)):    # right peak at 300 px or exactly 1 lane width
+        track = lanes.track_new()
+        track, _ = lanes.sequence_step(track, lanes.fit_context(_top_mask([130]), cfg), cfg)   # left only
+        track, info = lanes.sequence_step(track, lanes.fit_context(_top_mask([130, far]), cfg), cfg)
+        b = _bottom(track, cfg)
+        assert (info['step']['right'] == 'init') == ok, (far, info['step'])
+        if ok:
+            assert abs(b['right'] - far) < 3
+
+
+def test_implied_side_reports_the_other_boundary_one_lane_width_away():
+    cfg = _lc_cfg(implied_side=True)
+    lw = cfg['lane']['fit']['expected_x'][1] - cfg['lane']['fit']['expected_x'][0]
+    track = lanes.track_new()
+    track, _ = lanes.sequence_step(track, lanes.fit_context(_top_mask([330]), cfg), cfg)     # right only
+    b = _bottom(track, cfg)
+    assert abs(b['right'] - 330) < 3 and abs(b['left'] - (b['right'] - lw)) < 1e-6
+    off = _lc_cfg()
+    assert _bottom(track, off)['left'] is None
+
+
+def test_gate_sigma_widens_the_gate_after_misses():
+    old = {'left': (0.0, 150.0), 'right': (0.0, 490.0)}
+    moved = {'left': (0.0, 175.0), 'right': (0.0, 490.0)}         # 25 px: outside the fixed 20 px gate
+    for gs, want in ((0.0, 'rejected'), (6.0, 'update')):
+        cfg = _lc_cfg(gate_sigma=gs)
+        track = lanes.track_new()
+        track, _ = lanes.track_step(track, old, old, cfg, 720, 640)
+        for _ in range(3):                                        # misses grow P
+            track, _ = lanes.track_step(track, {'right': old['right']}, {}, cfg, 720, 640)
+        track, info = lanes.track_step(track, moved, moved, cfg, 720, 640)
+        assert info['left'] == want, gs
+
+
+def test_side_reacquire_needs_k_stable_frames_outside_the_gate():
+    k = 3
+    cfg = _lc_cfg(reacq_mode='side', reacq_k=k)
+    old = {'left': (0.0, 150.0), 'right': (0.0, 490.0)}
+    cal = {'left': (0.0, 220.0), 'right': (0.0, 490.0)}
+    track = lanes.track_new()
+    track, _ = lanes.track_step(track, old, old, cfg, 720, 640)
+    for i in range(1, k + 1):
+        track, info = lanes.track_step(track, old, cal, cfg, 720, 640)
+        assert info['left'] == ('reacquired' if i == k else 'update'), i
+    assert abs(_bottom(track, cfg)['left'] - 220) < 1e-6 and info['right'] == 'update'

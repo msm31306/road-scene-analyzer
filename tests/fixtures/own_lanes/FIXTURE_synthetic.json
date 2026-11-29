@@ -1,0 +1,102 @@
+{
+ "_comment": "TEST FIXTURE: synthetic numbers, not real labels. Used only by tests/test_own.py.",
+ "session": "FIXTURE_synthetic",
+ "eval_rows": [
+  430,
+  470,
+  510,
+  550,
+  590,
+  630,
+  670,
+  710
+ ],
+ "image_wh": [
+  1280,
+  720
+ ],
+ "convention": "lane line centre (TuSimple): x of the middle of the painted line, through dash gaps",
+ "annotator": "TEST FIXTURE",
+ "tool": "tools/label_lanes.py",
+ "created": "2026-11-27T00:00:00",
+ "frames": {
+  "v0_000019": {
+   "left": [
+    520.0,
+    490.0,
+    460.0,
+    430.0,
+    400.0,
+    370.0,
+    340.0,
+    330.0
+   ],
+   "right": [
+    null,
+    780.0,
+    810.0,
+    840.0,
+    870.0,
+    900.0,
+    930.0,
+    960.0
+   ],
+   "n_set": 16,
+   "tag": "easy",
+   "done": true,
+   "updated": "2026-11-27T00:00:00"
+  },
+  "v0_000039": {
+   "left": [
+    null,
+    null,
+    470.0,
+    440.0,
+    410.0,
+    380.0,
+    350.0,
+    320.0
+   ],
+   "right": [
+    760.0,
+    790.0,
+    820.0,
+    850.0,
+    880.0,
+    910.0,
+    940.0,
+    970.0
+   ],
+   "n_set": 16,
+   "tag": "night",
+   "done": true,
+   "updated": "2026-11-27T00:00:00"
+  },
+  "v0_000059": {
+   "left": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    310.0
+   ],
+   "right": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+   ],
+   "n_set": 1,
+   "tag": null,
+   "done": false,
+   "updated": "2026-11-27T00:00:00"
+  }
+ }
+}

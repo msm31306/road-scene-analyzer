@@ -38,3 +38,12 @@ docs/brief.txt
 *.token
 kaggle.json
 docs/gui_phase3_test_*.jpg
+dist/
+
+# E1c replay caches (regenerable)
+runs/E1c/cache/
+runs/E1c/E7/cache/
+
+# Report figures and deck contain dataset frames (TuSimple/BDD): keep local
+docs/report_figs/*.jpg
+docs/Road_Scene_Analyzer.pptx

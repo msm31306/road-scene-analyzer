@@ -256,6 +256,7 @@ def run_video(cfg, src, out_path, lane_weights=None, object_weights=None, propos
     if write_video:
         writer, fourcc_used = open_writer(out_path, fps, fourcc or vc.get('fourcc', 'mp4v'), fallback_fourcc)
     lane_track, obj_state, warn = lanes.track_new(), tracking.tracker_new(), ldw.warning_new()
+    flow_state = {} if vc.get('flow_arrows', False) else None   # E10 sparse LK arrows (needs cfg flow block); default off
     track_rows, frame_rows, timings = [], [], []
     try:
         for i, raw in enumerate(iter_frames(src, max_frames), start=1):
@@ -299,6 +300,11 @@ def run_video(cfg, src, out_path, lane_weights=None, object_weights=None, propos
             polys = {sd: lanes.lane_polyline_image(ln[sd], H_inv, wh) for sd in ('left', 'right')}
             s = time.perf_counter()
             frame = draw_frame(img, polys, rows, classes, {'offset_m': off_m, 'warning': warn['on']}, i, proposed)
+            if flow_state is not None:
+                from rsa import flow
+                s_f = time.perf_counter()
+                flow_state, frame = flow.video_arrows_step(flow_state, img, cfg, frame)
+                t['flow'] = (time.perf_counter() - s_f) * 1000
             if frame_hook is not None:
                 s_h = time.perf_counter()
                 frame = frame_hook(img, frame, i, rows)

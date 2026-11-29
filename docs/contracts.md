@@ -167,6 +167,8 @@ def export(fr, image, out_dir) -> dict      # writes {id}_overlay.png, {id}_topv
 
 ## Config keys (see configs/E1.yaml for the full canonical file)
 
+E1c (optional, `lane.temporal`): `sequence_step` / `track_step` / `track_lanes` accept keys assoc (side|nearest), init_tol, swap_centre, swap_margin, gate_sigma, reacq_mode (both_shift|side), implied_side, width_source (calibrated|tracked); absent or default = E1b behaviour. `track_lanes` gains optional `w=`; the track dict adds n_swapped, side_reacq, cal_prev, width.
+
 ## rsa/ldw.py, rsa/tracking.py, rsa/video.py  (phase 3: lane-departure warning, video mode; E7)
 
 ```python
@@ -240,4 +242,33 @@ def explain_box(model_or_weights, image_bgr, box_xywh, crop=64, pad=0.10, **expl
 def load_explainer(weights_path, device='cpu', logit_bias='auto', temperature='auto') -> (model, bias, T)
 def deletion_insertion(model, crops, heat, target, steps=64, ...) -> dict
 def run_e9(cfg, limit=None) -> dict   # runs/E9/*
+```
+
+## rsa/flow.py (optical flow for video input; E10)
+```
+# IMAGE px of the 1280x720 frame; lost point = nan. Ego model fitted on road points below the horizon (a plane gives an
+# exact homography between two views); residual = object motion + off-plane parallax.
+def detect_corners(gray, fc, mask=None) -> np.ndarray            # Shi-Tomasi
+def lk_step(g0, g1, p0, cfg, init=None) -> dict                  # p1, fb_err, status (FB <= flow.fb_thresh_px)
+def dense_flow(g0, g1, fb_cfg) / flow_to_color(flow)             # Farneback
+def draw_flow_arrows(img, p0, p1, status, scale=1.0, ...) -> np.ndarray
+def fit_ego_motion(p0, p1, ec) -> (H | None, inliers)
+def track_clip(grays, cfg, boxes=None) -> dict
+def predict_arms(grays, pts, cfg, clip=None, boxes=None) -> {arm: (P, T, 2)}   # lk_fb, lk_nofb, lk_ego_init, ego_h, const
+def classify_failures(pair, g0, g1, boxes0, boxes1, cfg) -> causes
+def evaluate_labels(cfg, clips) -> {'status': 'ok' | 'pending manual labels', ...}
+def video_arrows_step(state, img_bgr, cfg, canvas=None)          # run_video when video.flow_arrows (default false)
+def run_e10(cfg, limit=None) -> dict                             # runs/E10/*
+# Manual labels: annotations/flow_points/<date>_<clip>.json written by tools/label_points.py
+```
+
+## rsa/own.py (own phone videos, held-out lane test; E11)
+```
+# image_id = '<session>/<frame>'. Labels: annotations/own_lanes/<session>.json (per-row x at the 8 eval rows, null = not visible, tag)
+def select_frames(manifest, per_session, min_total) -> pd.DataFrame
+def load_labels(labels_dir, eval_rows, selection=None) -> dict
+def camera_from_lane_clicks(pts, widen=0.4, ...) -> cam      # camera_tusimple rule
+def camera_from_vp(vp, base_cam, ...) -> cam                 # GUI auto camera, rows 420/710
+def run_e11(cfg, scorer=None, limit=None) -> dict            # arms x cameras (own, tusimple); 'pending: no labels yet' without labels
+# Tools: tools/own_data.py {extract, select, camera, status}; tools/label_lanes.py
 ```

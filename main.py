@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import glob
+import itertools
 import logging
 import os
 import time
@@ -247,16 +248,22 @@ def cmd_evaluate(args):
 def cmd_exp(args):
     """Run one experiment end to end, dispatching on cfg['name']."""
     cfg = pipeline.load_config(args.config)
-    runners = {'E1': run_e1, 'E1b': run_e1b, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4, 'E5': run_e5, 'E6': run_e6}
-    if cfg.get('name') in ('E7', 'E8', 'E9'):  # phase 3 modules, imported lazily
+    runners = {'E1': run_e1, 'E1b': run_e1b, 'E1c': run_e1b, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4, 'E5': run_e5, 'E6': run_e6}
+    if cfg.get('name') in ('E7', 'E8', 'E9', 'E10', 'E11'):  # phase 3 modules, imported lazily
         from rsa import distance, ldw
         runners.update({'E7': ldw.run_e7, 'E8': distance.run_e8})
         if cfg['name'] == 'E9':
             from rsa import gradcam
             runners['E9'] = gradcam.run_e9
+        if cfg['name'] == 'E10':
+            from rsa import flow
+            runners['E10'] = flow.run_e10
+        if cfg['name'] == 'E11':
+            from rsa import own
+            runners['E11'] = own.run_e11
     if cfg.get('name') not in runners:
         raise SystemExit(f"cfg name {cfg.get('name')!r} is not one of {sorted(runners)}")
-    if cfg['name'] in ('E1', 'E1b'):
+    if cfg['name'] in ('E1', 'E1b', 'E1c'):
         runners[cfg['name']](cfg, allow_untuned=args.allow_untuned)
     else:
         runners[cfg['name']](cfg)
@@ -282,10 +289,13 @@ def cmd_video_stats(args):
 
 def cmd_tune(args):
     """Tune lane thresholds on the validation split; writes runs/<name>/tuned.yaml.
-    --steps 45 tunes only the E1b knobs (quadratic guards, temporal filter) on top of the config's values."""
+    --steps 45 tunes only the E1b knobs (quadratic guards, temporal filter) on top of the config's values;
+    --steps 6 the E1c lane-change knobs of the temporal tracker."""
     cfg = pipeline.load_config(args.config)
     steps = getattr(args, 'steps', '123') or '123'
-    if set(steps) <= set('45'):
+    if steps == '6':
+        run_tune_e1c(cfg)
+    elif set(steps) <= set('45'):
         run_tune_e1b(cfg)
     else:
         run_tune(cfg)
@@ -668,6 +678,83 @@ def run_tune_e1b(cfg: dict) -> dict:
     print(f"  lane.fit: quad_max_abs_a: {values['lane.fit.quad_max_abs_a']}, quad_min_span: {values['lane.fit.quad_min_span']}")
     print(f"  lane.temporal: q: {values['lane.temporal.q']}, gate_px: {values['lane.temporal.gate_px']}, "
           f"reacq_k: {values['lane.temporal.reacq_k']}")
+    return values
+
+
+# E1c grids (main.py tune <cfg> --steps 6): lane-change knobs of lanes.sequence_step / track_step (lane.temporal.*),
+# on top of the E1b values. Defaults (= E1b) first, so ties keep them. Grid 2 was added after grid 1: init_tol
+# extended once (grid-1 optimum 0.15 on the edge), new width_source knob; gate_sigma and reacq_mode 'side' gave
+# nothing in grid 1 and stay at their E1b values. Validation only; pick_best over the union of both grids.
+E1C_TUNE = [
+    dict(assoc=['side', 'nearest'], swap_centre=[False, True], swap_margin=[0.0, 10.0, 20.0], init_tol=[0.25, 0.15, 0.35],
+         gate_sigma=[0.0, 3.0], reacq_mode=['both_shift', 'side'], max_miss=[5, 3], implied_side=[False, True]),
+    dict(assoc=['side', 'nearest'], swap_centre=[False, True], swap_margin=[0.0, 10.0, 20.0],
+         init_tol=[0.25, 0.15, 0.35, 0.10, 0.05], max_miss=[5, 3], implied_side=[False, True],
+         width_source=['calibrated', 'tracked'])]
+E1C_DEFAULTS = {'assoc': 'side', 'init_tol': 0.25, 'swap_centre': False, 'swap_margin': 0.0, 'gate_sigma': 0.0,
+                'reacq_mode': 'both_shift', 'max_miss': 5, 'implied_side': False, 'width_source': 'calibrated'}
+
+
+def e1c_grid(g: dict) -> list[dict]:
+    """Settings of one E1C_TUNE grid without no-op repeats: swap and init_tol act only with assoc nearest,
+    swap_margin only with swap, width_source 'tracked' only through the width prior (nearest) or implied_side."""
+    out = []
+    for v in itertools.product(*g.values()):
+        k = dict(zip(g, v))
+        if k['assoc'] == 'side' and (k['swap_centre'] or k['init_tol'] != 0.25):
+            continue
+        if k['assoc'] == 'side' and not k['implied_side'] and k.get('width_source') == 'tracked':
+            continue
+        if not k['swap_centre'] and k['swap_margin'] != 0.0:
+            continue
+        out.append(k)
+    return out
+
+
+def run_tune_e1c(cfg: dict) -> dict:
+    """Tune the E1c lane-change knobs on the TuSimple VAL split (never test), rule pick_best over both grids.
+
+    Hard-CNN evidence, line model, every other value from the config (the E1b-tuned ones, copied into
+    runs/<name>/tuned.yaml so check_tuned sees all keys). All settings run in one clip_pass (evidence once per
+    frame, side fits shared through the fit cache). Writes tune_lanechange_grid{1,2}.csv and tuned.yaml."""
+    tc = {**DEFAULT_TUNE, **(cfg.get('tune') or {})}
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
+    cam = load_camera(cfg)
+    df, gts = lane_split(cfg, 'val')
+    scorer, lane_w = lane_scorer(cfg)
+    hard = cfg_set(cfg_set(cfg_set(cfg, 'lane.patch_filter', True), 'lane.patch_filter_mode', 'hard'), 'lane.fit.model', 'line')
+    grids = [e1c_grid(g) for g in E1C_TUNE]
+    arms = []
+    for gi, grid in enumerate(grids, start=1):
+        for k in grid:
+            c = hard
+            for key, v in {**E1C_DEFAULTS, **k}.items():
+                c = cfg_set(c, f'lane.temporal.{key}', v)
+            arms.append({'name': f"g{gi} " + ' '.join(f'{a}={b}' for a, b in k.items()), 'cfg': c, 'cnn': True,
+                         'temporal': True, 'setting': k, 'grid': gi})
+    preds, _, _, _ = clip_pass(df, cfg, cam, arms, scorer)
+    rows = {1: [], 2: []}
+    for a in arms:
+        rows[a['grid']].append({'setting': a['name'][3:], **a['setting'], **arm_summary(preds[a['name']], gts)})
+    best = pick_best(rows[1] + rows[2], tc['valid_tol'])
+    keys = ('lane.fit.residual_threshold', 'lane.fit.min_inliers', 'lane.patch.threshold', 'lane.soft.unscored_weight',
+            'lane.soft.min_weight', 'lane.soft.gamma', 'lane.fit.quad_max_abs_a', 'lane.fit.quad_min_span',
+            'lane.temporal.q', 'lane.temporal.gate_px', 'lane.temporal.reacq_k')
+    values = {k: cfg_get(cfg, k) for k in keys}
+    values.update({f'lane.temporal.{k}': (best[k] if k in best and not pd.isna(best[k]) else d)
+                   for k, d in E1C_DEFAULTS.items()})
+    rule = (f"lowest mae_valid among settings with valid_fraction >= best - {tc['valid_tol']} (both grids); "
+            'ties keep the earlier grid entry')
+    os.makedirs(out_dir, exist_ok=True)
+    for gi in (1, 2):
+        pd.DataFrame(rows[gi]).to_csv(os.path.join(out_dir, f'tune_lanechange_grid{gi}.csv'), index=False)
+    with open(tuned_path(cfg), 'w') as f:
+        yaml.safe_dump({'values': values, 'rule': rule, 'split': 'tusimple val', 'n_images': len(df),
+                        'steps': '6 (E1c lane-change knobs, grids 1 and 2) on top of the E1b values',
+                        'lane_weights': lane_w}, f, sort_keys=False)
+    print(f"rule: {rule}\nbest: {best['setting']} (valid {best['valid_fraction']:.4f}, MAE {best['mae_valid']:.3f})")
+    print(f'wrote {tuned_path(cfg)}; paste into configs/E1c.yaml lane.temporal:')
+    print('  ' + ', '.join(f"{k.split('.')[-1]}: {v}" for k, v in values.items() if k.startswith('lane.temporal.')))
     return values
 
 
@@ -1548,7 +1635,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--config', default='configs/E7.yaml')
     s.set_defaults(func=cmd_video_stats)
 
-    s = sub.add_parser('exp', help='run one experiment end to end (E1..E9)')
+    s = sub.add_parser('exp', help='run one experiment end to end (E1..E11)')
     s.add_argument('config')
     s.add_argument('--allow-untuned', action='store_true',
                    help='E1 only: run on test without runs/<name>/tuned.yaml (result marked UNTUNED)')
@@ -1558,7 +1645,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('config')
     s.add_argument('--steps', default='123',
                    help="'123' (default): fit, patch threshold, soft knobs; '45': E1b quadratic guards and "
-                        'temporal filter, on top of the values already in the config')
+                        "temporal filter, on top of the values already in the config; '6': E1c lane-change "
+                        'knobs of the temporal tracker')
     s.set_defaults(func=cmd_tune)
 
     s = sub.add_parser('exp-preproc', help='gray/hsv x gaussian/bilateral comparison on validation')

@@ -41,6 +41,17 @@ Lane-patch CNN quality on test patches (`runs/E1/lane_patch_quality.json`): at t
 
 Runtime per 1280x720 image (M3, CNN on MPS): classical lane path median 16 ms; CNN-filtered 38 ms (patch filter 20 ms).
 
+## Preprocessing comparison (`runs/E1_preproc/metrics.md`, validation, 560 images, classical arm)
+
+| Setting | Candidate precision | Recall (painted pixels) | Valid | MAE valid (px) | MAE with failures (px) |
+|---|---|---|---|---|---|
+| gray + gaussian | 0.598 | 0.957 | 0.920 | 15.9 | 30.5 |
+| gray + bilateral | 0.757 | 0.903 | 0.846 | 11.1 | 38.2 |
+| hsv + gaussian (used) | 0.578 | 0.963 | 0.914 | 16.1 | 31.4 |
+| hsv + bilateral | 0.737 | 0.914 | 0.850 | 11.8 | 38.5 |
+
+Bilateral filtering raises precision but loses faint paint, so fewer frames are valid. HSV + gaussian was chosen before this run (yellow paint); gray + gaussian is marginally better on validation. Disclosed, not changed, to keep the reported experiments as run.
+
 ## E2: dense classifier vs object CNN, same crops and split (BDD100K test, 7,731 crops, 3 seeds)
 
 | Model | Accuracy | Macro-F1 | F1 bg | F1 car | F1 bus | F1 moto | TuSimple pseudo-label accuracy |
@@ -230,3 +241,66 @@ Grad-CAM beats the centre map on all three measures, also on seeds 1 and 2. Blac
 The blur-deletion variant was added after a 40-crop smoke run and is secondary. Lane CNN: Grad-CAM beats centre on deletion -0.168 [-0.209, -0.125] and insertion +0.043 [+0.034, +0.055].
 Sanity check (Adebayo et al. 2018, randomized weights): object CNN passes (Spearman rho -0.02 [-0.03, 0.00]); lane CNN only partly (rho 0.25 [0.22, 0.28]): a random conv net still responds to bright paint edges.
 Panels (`runs/E9/panels/`): correct cars light up roof line, bumper and tail lights; failures show a "bright blob means car" shortcut at night, and the letterbox bar edge (box aspect) is used as a cue.
+
+## Results by challenge and difficulty (`runs/challenges/metrics.md`, `tools/challenge_breakdown.py`)
+Levels are fixed by rule before scoring (`configs/challenge_levels.yaml`); no retraining, existing predictions and weights only.
+Lanes: difficult = night, faded or occluded tag, GT curvature >= 8 px, lane change, or fewer than 2 ego boundaries labeled; easy = easy tag, curvature <= 3 px, both ego boundaries labeled near the bottom; moderate = the rest.
+Objects: five factors (low light, bad weather, occluded, truncated, short side < 48 px); easy = none, difficult = 2 or more, moderate = the rest.
+
+| Lanes, TuSimple test | easy (n=1,387) | moderate (1,217) | difficult (178) |
+|---|---|---|---|
+| classical: MAE px / valid | 9.88 / 0.981 | 17.25 / 0.949 | 28.95 / 0.809 |
+| cnn | 9.72 / 0.986 | 16.15 / 0.942 | 27.15 / 0.798 |
+| cnn + temporal | 7.77 / 0.999 | 14.88 / 0.984 | 35.88 / 0.893 |
+| cnn minus classical, MAE [95% CI] | -0.14 [-0.59, +0.17] | -0.66 [-1.65, +0.46] | +0.50 [-1.63, +4.12] |
+| temporal minus cnn, MAE [95% CI] | -1.95 [-2.61, -1.33] | -1.81 [-3.24, -0.52] | +4.46 [-3.72, +16.93] |
+
+The CNN filter is not significant at any level and loses valid frames at night (-0.028 [-0.075, -0.009]). Temporal smoothing helps on easy and moderate, not on difficult; on the 29 lane-change frames it is clearly worse (153 vs 91 px). The strongest single predictor of error is a missing near-field ego label (about 30 vs 10 px).
+Lane departure (E7, cnn + temporal) offset MAE: easy 0.034 m, moderate 0.070 m, difficult 0.162 m; warning F1 0.813 / 0.905 / 0.840.
+
+| Objects, BDD100K test crops, accuracy / macro-F1 (3 seeds) | easy (1,217) | moderate (2,972) | difficult (3,542) |
+|---|---|---|---|
+| E2 dense | 0.692 / 0.522 | 0.660 / 0.541 | 0.562 / 0.472 |
+| CNN with augmentation | 0.944 / 0.776 | 0.914 / 0.815 | 0.830 / 0.723 |
+| CNN without augmentation | 0.938 / 0.779 | 0.911 / 0.814 | 0.847 / 0.748 |
+| Deployed (no aug + bias + temperature) | 0.952 / 0.859 | 0.920 / 0.843 | 0.886 / 0.811 |
+
+CNN beats dense by about +0.25 macro-F1 at every level. Augmentation's harm is concentrated in hard crops (difficult -0.025, occluded -0.031, dawn/dusk -0.060, 0 of 3 seeds favour aug). Deployed model by time of day: day 0.851, night 0.764, dawn/dusk 0.788 macro-F1.
+Negative finding: one global temperature lowers ECE in daytime (0.025 to 0.007) but raises it at night (0.015 to 0.030).
+Run details (resolution, hardware, per-stage timing, training time): `runs/run_details.md`.
+
+## E10: optical flow on video (`runs/E10/metrics.md`, `rsa/flow.py`)
+Shi-Tomasi corners + pyramidal Lucas-Kanade (window 21, 3 levels) with a 1 px forward-backward check (standard OpenCV values, not tuned); motion arrows with cv2.arrowedLine; Farneback for a dense picture.
+Camera motion: a homography fitted with RANSAC on road points below the horizon and outside vehicle boxes; the residual is object motion plus off-plane parallax.
+
+Synthetic sequences (28 TuSimple frames x 5 motions, warped by known homographies, exact ground truth), frame 1 to 20:
+
+| Motion | LK+FB fail / error px | Constant position fail | LK+FB minus constant, fail rate [95% CI] |
+|---|---|---|---|
+| forward | 0.021 / 0.62 | 0.971 | -0.951 [-0.958, -0.941] |
+| fast forward | 0.054 / 2.56 | 0.996 | -0.937 [-0.951, -0.923] |
+| yaw | 0.021 / 0.06 | 1.000 | -0.979 [-0.983, -0.972] |
+| shake | 0.043 / 0.04 | 0.000 | +0.043 [+0.034, +0.054] |
+
+The ego-homography-only baseline wins on synthetic data by construction (the true motion is one homography), so this part only validates the tracker; the comparison with manually labeled points (real moving cars, parallax) is pending: the team labels 10 rule-chosen clips with `tools/label_points.py`.
+The FB check removes drift (fast forward: mean error 2.56 vs 3.06 px) at the cost of a few correct tracks; 13 of 3,414 kept fast-forward points still drifted, 9 on lane paint (repeated-dash aliasing).
+Real clips (10 rule-chosen test clips): 39% [30, 47] of frame-1 corners survive to frame 20; 92% of road vectors point away from the vanishing point (forward camera motion); ego residual 0.74 px on the road vs 6.97 px above it (parallax) and +2.11 px [1.10, 4.27] more inside vehicle boxes (moving cars).
+Lost points: left the frame 59%, large motion or blur in the near field 34%, guardrail repeats and parallax 5%, moving cars 1.4%, occlusion by a vehicle 0.2%, low-texture road 0.1% (rule-based causes, not ground truth).
+
+## E1c: lane-change tracker (`runs/E1c/vs_E1b.md`, `configs/E1c.yaml`): negative result, E1b stays final
+
+Goal: fix the E1b failure on lane changes (29 test frames flagged as crossing; E1b MAE 153 px there). Cause: `pick_peaks` splits peaks at the centre column, so a boundary crossing the centre is invisible to its tracked side, gets gated out, and the side re-initialises from the centred prior.
+New optional `lane.temporal` keys (nearest-peak association with a width prior, centre swap, uncertainty-scaled gate, per-side re-acquire, implied second side, tracked width); defaults reproduce E1b exactly (pin test on cached val clips).
+Tuned on validation only (400 settings, `main.pick_best`): chosen assoc nearest, init_tol 0.10, implied_side true. Val: valid 0.988 / MAE 11.06 vs E1b 0.959 / 11.50. Test, run once (E1c minus E1b, paired 95% BCa CI):
+
+| subset | E1b valid / MAE | E1c valid / MAE | penalized MAE diff |
+|---|---|---|---|
+| all (2,782) | 0.985 / 12.50 | 1.000 / 13.86 | -0.66 [-1.99, +0.89] |
+| lane change (29) | 0.828 / 153.4 | 1.000 / 227.0 | +73.5 [-13.9, +174.2] |
+| no lane change (2,753) | 0.987 / 11.26 | 1.000 / 11.61 | -1.44 [-2.48, -0.38] |
+| difficult (178) | 0.893 / 35.88 | 1.000 / 50.59 | +2.21 [-14.66, +21.30] |
+
+Valid fraction rises by construction (implied side always outputs two lanes), so penalized MAE is the like-for-like number. Off lane changes E1c is slightly better; on lane changes it is worse because nearest association keeps following the old boundaries.
+Why validation could not catch it: the val split has only 2 lane-change frames, so the choice was driven by the common case. Lesson for the report: a tuning split must contain the failure mode you are tuning for.
+Ablations replayed on the same test pass (defined before looking at test, not used for any choice): implied side alone on E1b gives penalized -1.19 [-1.73, -0.71] overall and -15.0 [-32.6, -4.5] on lane changes; it is the one helpful piece but cannot be adopted from test results.
+E7 with the E1c arm: offset MAE 0.063 m vs 0.057 m, warning F1 0.879 vs 0.882. Runtime 69 ms/frame vs about 40 ms for E1b (machine shared at the time).

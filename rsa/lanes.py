@@ -682,6 +682,27 @@ def run_lanes(img, cam, cfg, score_patches=None):
 # lane width) from the prediction, in the same direction, the car has changed lanes: the track is reset to it.
 # A side rejected or missing on more than max_miss consecutive frames is dropped and re-initialized
 # from the calibrated prior (recovers from a wrong start).
+#
+# Lane-change handling (E1c; every key below is optional and its default reproduces E1b exactly):
+#   assoc 'side' (default): E1b. A tracked side takes the peak nearest its prediction among the peaks on
+#     ITS side of the centre column (pick_peaks with the tracked prior).
+#   assoc 'nearest': a tracked side takes the peak nearest its prediction among ALL peaks (greedy, nearest
+#     pair first, one peak per side), so a boundary can be followed across the centre column. A side with
+#     no track while the other side is tracked uses the width prior (other side -+ lane width) and accepts
+#     the nearest peak on its own side of the other boundary only within init_tol x lane width of it.
+#     With no track at all, the calibrated prior (pick_peaks, as E1b).
+#   swap_centre: when a tracked boundary's predicted bottom x passes the centre column (the car's position,
+#     the same rule data.ego_lanes uses for the ground truth) by more than swap_margin px, the car has driven
+#     over it: that boundary becomes the other side's track and its old side is emptied (re-initialized by
+#     the width prior). Needs assoc 'nearest' to follow the boundary to the centre.
+#   gate_sigma > 0: gate = max(gate_px, gate_sigma * sqrt(P + r)) (innovation-based, widens after misses).
+#   reacq_mode 'both_shift' (default, E1b rule above) | 'side': additionally re-initialize ONE side from the
+#     calibrated fit when that fit is outside the gate on reacq_k consecutive frames and stable between
+#     those frames (within the gate of its previous value).
+#   implied_side (output only, track_lanes): with exactly one side tracked, report the other as the tracked
+#     one shifted by the lane width (the far boundary is often outside the top view when off-centre).
+#   width_source 'calibrated' (default: lane.fit.expected_x spacing) | 'tracked': the width used by the width
+#     prior and implied_side is the last one seen with both sides tracked (if within 30% of calibrated).
 
 def track_rows(h):
     """Top-view rows where the tracked state is stored: top, middle, bottom."""
@@ -691,7 +712,8 @@ def track_rows(h):
 def track_new():
     """Empty track (no state on either side yet)."""
     return {'left': None, 'right': None, 'reacq': 0,
-            'n_rejected': 0, 'n_missing': 0, 'n_reacquired': 0, 'n_dropped': 0}
+            'n_rejected': 0, 'n_missing': 0, 'n_reacquired': 0, 'n_dropped': 0, 'n_swapped': 0,
+            'side_reacq': {'left': 0, 'right': 0}, 'cal_prev': {'left': None, 'right': None}, 'width': None}
 
 
 def track_prior(track, cfg, center):
@@ -701,17 +723,38 @@ def track_prior(track, cfg, center):
     return [float(track[s]['x'][-1]) if track[s] is not None else float(exp[i]) for i, s in enumerate(SIDES)]
 
 
-def track_lanes(track, cfg, h):
-    """Current lanes as coefficient tuples (degree from lane.fit.model) from the tracked row positions."""
+def track_lanes(track, cfg, h, w=None):
+    """Current lanes as coefficient tuples (degree from lane.fit.model) from the tracked row positions.
+    lane.temporal.implied_side (default false): with exactly one side tracked, the other is reported as
+    the tracked one shifted by the calibrated lane width (needs lane.fit.expected_x, or w for the fallback)."""
     deg = 2 if cfg['lane']['fit'].get('model', 'line') == 'quadratic' else 1
     ys = track_rows(h)
-    return {s: (None if track[s] is None else tuple(float(v) for v in np.polyfit(ys, track[s]['x'], deg)))
-            for s in SIDES}
+    out = {s: (None if track[s] is None else tuple(float(v) for v in np.polyfit(ys, track[s]['x'], deg)))
+           for s in SIDES}
+    tc = cfg['lane'].get('temporal') or {}
+    have = [s for s in SIDES if out[s] is not None]
+    if tc.get('implied_side', False) and len(have) == 1 and (cfg['lane']['fit'].get('expected_x') or w):
+        lw = _track_width(track, cfg, w if w is not None else 0)
+        s = have[0]
+        o = 'right' if s == 'left' else 'left'
+        out[o] = tuple(float(v) for v in np.polyfit(ys, track[s]['x'] + (lw if o == 'right' else -lw), deg))
+    return out
 
 
 def _lane_width(cfg, w):
     exp = cfg['lane']['fit'].get('expected_x')
     return float(exp[1] - exp[0]) if exp else 0.55 * float(w)
+
+
+def _track_width(track, cfg, w):
+    """Lane width (px, vector over track_rows) for the width prior and implied_side: the calibrated width,
+    or with lane.temporal.width_source 'tracked' the last width seen with both sides tracked (stored only
+    when within 30% of the calibrated width at the bottom row)."""
+    lw = _lane_width(cfg, w)
+    tc = cfg['lane'].get('temporal') or {}
+    if tc.get('width_source', 'calibrated') == 'tracked' and track.get('width') is not None:
+        return np.asarray(track['width'], float)
+    return np.full(3, lw)
 
 
 def track_step(track, meas, cal, cfg, h, w):
@@ -721,12 +764,17 @@ def track_step(track, meas, cal, cfg, h, w):
     'reacquired' | 'none'}). See the block comment above for the rules."""
     tc = cfg['lane']['temporal']
     q, r, gate = float(tc['q']), float(tc['r']), float(tc['gate_px'])
+    gate_sigma = float(tc.get('gate_sigma', 0.0))
     ys = track_rows(h)
     tr = {k: (dict(v) if isinstance(v, dict) else v) for k, v in track.items()}
+    for k_, v_ in track_new().items():               # tracks made before E1c keys existed
+        tr.setdefault(k_, dict(v_) if isinstance(v_, dict) else v_)
     info = {}
     for s in SIDES:                                  # predict
         if tr[s] is not None:
             tr[s]['P'] = tr[s]['P'] + q
+    gates = {s: (gate if (tr[s] is None or gate_sigma <= 0) else max(gate, gate_sigma * float(np.sqrt(tr[s]['P'] + r))))
+             for s in SIDES}
 
     # Lane change: both calibrated sides about one lane width away from the prediction, same direction.
     lw, tol = _lane_width(cfg, w), float(tc['reacq_tol'])
@@ -743,7 +791,26 @@ def track_step(track, meas, cal, cfg, h, w):
         tr['n_reacquired'] += 1
         return tr, info
 
+    if tc.get('reacq_mode', 'both_shift') == 'side':   # one side: calibrated fit outside the gate, stable, k frames
+        for s in SIDES:
+            c = cal.get(s)
+            cx = None if c is None else float(lane_x(c, ys[-1:])[0])
+            prev = tr['cal_prev'][s]
+            out_gate = cx is not None and tr[s] is not None and abs(cx - tr[s]['x'][-1]) > gates[s]
+            stable = prev is not None and cx is not None and abs(cx - prev) <= gate
+            tr['side_reacq'] = dict(tr['side_reacq'])     # count restarts at 1 when the calibrated fit jumps
+            tr['side_reacq'][s] = (tr['side_reacq'][s] + 1 if stable else 1) if out_gate else 0
+            tr['cal_prev'] = dict(tr['cal_prev'])
+            tr['cal_prev'][s] = cx
+            if tr['side_reacq'][s] >= int(tc['reacq_k']):
+                tr[s] = {'x': lane_x(c, ys), 'P': r, 'miss': 0}
+                tr['side_reacq'][s] = 0
+                tr['n_reacquired'] += 1
+                info[s] = 'reacquired'
+
     for s in SIDES:                                  # update
+        if s in info:
+            continue
         z = meas.get(s)
         st = tr[s]
         if z is None:
@@ -756,7 +823,7 @@ def track_step(track, meas, cal, cfg, h, w):
             continue
         else:
             zx = lane_x(z, ys)
-            if abs(zx[-1] - st['x'][-1]) > gate:
+            if abs(zx[-1] - st['x'][-1]) > gates[s]:
                 info[s] = 'rejected'
                 tr['n_rejected'] += 1
             else:
@@ -770,7 +837,52 @@ def track_step(track, meas, cal, cfg, h, w):
                 tr[s] = None
                 info[s] = 'dropped'
                 tr['n_dropped'] += 1
+    if tc.get('width_source', 'calibrated') == 'tracked' and tr['left'] is not None and tr['right'] is not None:
+        wv = tr['right']['x'] - tr['left']['x']
+        if abs(wv[-1] - lw) <= 0.3 * lw:
+            tr['width'] = wv
     return tr, info
+
+
+def track_swap(track, cfg, center):
+    """lane.temporal.swap_centre: a tracked boundary whose predicted bottom x has passed the centre column
+    by more than swap_margin px changes identity (left -> right when the car drove left over it, and the
+    reverse); its old side is emptied. Returns a new track (counts n_swapped)."""
+    m = float((cfg['lane'].get('temporal') or {}).get('swap_margin', 0.0))
+    tr = dict(track)
+    tr.setdefault('n_swapped', 0)
+    if tr['left'] is not None and tr['left']['x'][-1] > center + m:
+        tr['right'], tr['left'] = tr['left'], None
+        tr['n_swapped'] += 1
+    elif tr['right'] is not None and tr['right']['x'][-1] < center - m:
+        tr['left'], tr['right'] = tr['right'], None
+        tr['n_swapped'] += 1
+    return tr
+
+
+def assoc_nearest(track, ctx, cfg):
+    """lane.temporal.assoc 'nearest': chosen peak per side (see the block comment above track_rows)."""
+    tracked = [s for s in SIDES if track[s] is not None]
+    if not tracked:
+        return pick_peaks(ctx, cfg, None)
+    peaks = [int(p) for p in ctx['peaks']]
+    chosen = {'left': None, 'right': None}
+    pairs = sorted((abs(p - float(track[s]['x'][-1])), i, s, p) for s in tracked for i, p in enumerate(peaks))
+    used = set()
+    for _, _, s, p in pairs:
+        if chosen[s] is None and p not in used:
+            chosen[s] = p
+            used.add(p)
+    if len(tracked) == 1:
+        o = tracked[0]
+        s = 'right' if o == 'left' else 'left'
+        xo = float(track[o]['x'][-1])
+        lw = float(_track_width(track, cfg, ctx['w'])[-1])
+        prior = xo + lw if s == 'right' else xo - lw
+        tol = float(cfg['lane']['temporal'].get('init_tol', 0.25)) * _lane_width(cfg, ctx['w'])
+        cand = [p for p in peaks if p not in used and (p > xo if s == 'right' else p < xo) and abs(p - prior) <= tol]
+        chosen[s] = min(cand, key=lambda p: abs(p - prior)) if cand else None
+    return chosen
 
 
 def fit_cached(ctx, p, cfg, cache):
@@ -804,7 +916,16 @@ def sequence_step(track, ctx, cfg, fit_cache=None):
     lets several arms reuse a side fit for the same peak; each entry keeps its compute time, so
     info['fit_ms'] is what this arm would pay on its own. Returns (track, info)."""
     cache = {} if fit_cache is None else fit_cache
-    chosen = pick_peaks(ctx, cfg, track_prior(track, cfg, ctx['center']))
+    tc = cfg['lane'].get('temporal') or {}
+    assoc = tc.get('assoc', 'side')
+    if tc.get('swap_centre', False):
+        track = track_swap(track, cfg, ctx['center'])
+    if assoc == 'side':
+        chosen = pick_peaks(ctx, cfg, track_prior(track, cfg, ctx['center']))
+    elif assoc == 'nearest':
+        chosen = assoc_nearest(track, ctx, cfg)
+    else:
+        raise ValueError(f"cfg lane.temporal.assoc must be 'side' or 'nearest', got {assoc!r}")
     chosen_cal = pick_peaks(ctx, cfg, None)
     meas, cal, fit_info = {}, {}, {}
     for s in SIDES:
