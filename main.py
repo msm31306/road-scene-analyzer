@@ -248,7 +248,7 @@ def cmd_evaluate(args):
 def cmd_exp(args):
     """Run one experiment end to end, dispatching on cfg['name']."""
     cfg = pipeline.load_config(args.config)
-    runners = {'E1': run_e1, 'E1b': run_e1b, 'E1c': run_e1b, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4, 'E5': run_e5, 'E6': run_e6}
+    runners = {'E1': run_e1, 'E1b': run_e1b, 'E1c': run_e1b, 'E12': run_e12, 'E2': run_e2, 'E3': run_e3, 'E4': run_e4, 'E5': run_e5, 'E6': run_e6}
     if cfg.get('name') in ('E7', 'E8', 'E9', 'E10', 'E11'):  # phase 3 modules, imported lazily
         from rsa import distance, ldw
         runners.update({'E7': ldw.run_e7, 'E8': distance.run_e8})
@@ -263,7 +263,7 @@ def cmd_exp(args):
             runners['E11'] = own.run_e11
     if cfg.get('name') not in runners:
         raise SystemExit(f"cfg name {cfg.get('name')!r} is not one of {sorted(runners)}")
-    if cfg['name'] in ('E1', 'E1b', 'E1c'):
+    if cfg['name'] in ('E1', 'E1b', 'E1c', 'E12'):
         runners[cfg['name']](cfg, allow_untuned=args.allow_untuned)
     else:
         runners[cfg['name']](cfg)
@@ -290,10 +290,12 @@ def cmd_video_stats(args):
 def cmd_tune(args):
     """Tune lane thresholds on the validation split; writes runs/<name>/tuned.yaml.
     --steps 45 tunes only the E1b knobs (quadratic guards, temporal filter) on top of the config's values;
-    --steps 6 the E1c lane-change knobs of the temporal tracker."""
+    --steps 6 the E1c lane-change knobs of the temporal tracker. An E12 config tunes the Hough knobs."""
     cfg = pipeline.load_config(args.config)
     steps = getattr(args, 'steps', '123') or '123'
-    if steps == '6':
+    if cfg.get('name') == 'E12':
+        run_tune_e12(cfg)
+    elif steps == '6':
         run_tune_e1c(cfg)
     elif set(steps) <= set('45'):
         run_tune_e1b(cfg)
@@ -822,7 +824,7 @@ def run_e1(cfg: dict, allow_untuned: bool = False) -> dict:
     """E1: classical vs CNN lane candidates (hard filter, soft weights), same RANSAC, TuSimple test.
 
     Arms come from cfg['arms'] (default: classical, cnn); each arm sets only lane.patch_filter and
-    lane.patch_filter_mode (hard | soft). All arms run on the same image; per-image paired
+    lane.patch_filter_mode (hard | soft), and optionally fit_method -> lane.fit.method (E12: ransac | hough). All arms run on the same image; per-image paired
     differences give the bootstrap CIs for every pair of e1_pairs (each arm vs classical, soft vs hard).
     Attribution per tag: share of false candidate pixels the CNN step removes (top view, label
     warped with the same H_road; weighted mass for the soft arm), and the change in valid fraction.
@@ -859,6 +861,8 @@ def run_e1(cfg: dict, allow_untuned: bool = False) -> dict:
 
     def arm_cfg(a):
         c = cfg_set(cfg, 'lane.patch_filter', bool(a['patch_filter']))
+        if 'fit_method' in a:                                          # E12 arms only
+            c = cfg_set(c, 'lane.fit.method', a['fit_method'])
         return cfg_set(c, 'lane.patch_filter_mode', a.get('patch_filter_mode', 'hard'))
 
     arm_list = [(a['name'], arm_fn(arm_cfg(a), scorer if a['patch_filter'] else None)) for a in arms]
@@ -912,11 +916,16 @@ E1_COUNTS = ('n_false_cand', 'n_false_removed', 'n_true_cand', 'n_true_removed')
 
 def e1_pairs(arms: list) -> list[tuple[str, str]]:
     """Paired comparisons (a, b), reported as b - a: every arm vs the first (classical), plus every
-    soft CNN arm vs every hard CNN arm (isolates hard threshold vs soft evidence)."""
+    soft CNN arm vs every hard CNN arm (isolates hard threshold vs soft evidence), plus (E12) every
+    hough arm vs the ransac arm with the same candidates."""
     names = [a['name'] for a in arms]
     mode = {a['name']: (a.get('patch_filter_mode', 'hard') if a['patch_filter'] else None) for a in arms}
     pairs = [(names[0], n) for n in names[1:]]
     pairs += [(h, s) for h in names if mode[h] == 'hard' for s in names if mode[s] == 'soft' and (h, s) not in pairs]
+    # E12: every hough arm vs the ransac arm with the same candidates (only the line fitter differs).
+    meth = {a['name']: a.get('fit_method', 'ransac') for a in arms}
+    pairs += [(r, h) for h in names if meth[h] == 'hough' for r in names
+              if meth[r] == 'ransac' and mode[r] == mode[h] and (r, h) not in pairs]
     return pairs
 
 
@@ -959,6 +968,131 @@ def per_tag_e1(per_img: pd.DataFrame, names: list[str], pairs: list, share_arms:
             tab[f'share_false_removed_{n}'] = tab[f'n_false_removed_{n}'] / tab[f'n_false_cand_{n}'].replace(0, np.nan)
             tab[f'share_true_removed_{n}'] = tab[f'n_true_removed_{n}'] / tab[f'n_true_cand_{n}'].replace(0, np.nan)
     return tab
+
+
+# ---------------------------------------------------------------- E12: RANSAC vs probabilistic Hough line fit
+
+def e12_grid(cfg: dict) -> list[dict]:
+    """E12 Hough grid from cfg tune.hough (lists per lane.fit.hough key, defaults first): full product."""
+    g = cfg['tune']['hough']
+    keys = ['threshold', 'min_line_length', 'max_line_gap', 'angle_max_deg', 'rho_theta']
+    out = []
+    for vals in itertools.product(*[g[k] for k in keys]):
+        d = dict(zip(keys, vals))
+        rho, theta = d.pop('rho_theta')
+        out.append({**d, 'rho': rho, 'theta_deg': theta})
+    return out
+
+
+def run_tune_e12(cfg: dict) -> dict:
+    """Tune lane.fit.hough on the TuSimple VAL split (never test) with the pick_best rule.
+
+    Classical candidates, like step 1 of run_tune (fit knobs are shared by the classical and CNN arms, so they
+    are fixed on the classical arm). Every other value stays at the E1 values. Peaks and band points come from
+    lanes.fit_context once per image, so all settings see the same evidence. Reference rows: RANSAC on the same
+    candidates, and the CNN arms (RANSAC, chosen Hough) on val. Writes runs/E12/tune_hough.csv and tuned.yaml.
+    """
+    from rsa import lanes
+    out_dir = os.path.join(cfg['paths']['runs'], cfg['name'])
+    cam = load_camera(cfg)
+    H_road, H_inv = lanes.road_homography(cam)
+    wh, rows_y = cam['topview_wh'], cfg['eval_rows']
+    df, gts = lane_split(cfg, 'val')
+    scorer, lane_w = lane_scorer(cfg)
+    base = cfg_set(cfg_set(cfg, 'lane.patch_filter', False), 'lane.fit.method', 'hough')
+    grid = e12_grid(cfg)
+    cfgs = {'h ' + ' '.join(f'{k}={v}' for k, v in g.items()): cfg_set(base, 'lane.fit.hough', dict(g)) for g in grid}
+    ransac = cfg_set(base, 'lane.fit.method', 'ransac')
+
+    def prepare(row, img):
+        mask = lanes.candidates(img, cam, cfg)
+        top_img, top_mask = lanes.to_topview(img, mask, H_road, wh)
+        hard, _ = lanes.patch_filter(top_img, top_mask, scorer, cfg)
+        return {'ctx': lanes.fit_context(top_mask, cfg), 'ctx_cnn': lanes.fit_context(hard, cfg)}
+
+    def arm(c, key='ctx'):
+        def fn(state):
+            s = time.perf_counter()
+            ln, _, _ = lanes.fit_frame(state[key], c)
+            return {'x_at_rows': lanes.to_image(ln, H_inv, wh, rows_y),
+                    'timings_ms': {'fit': (time.perf_counter() - s) * 1000}}
+        return fn
+
+    arms = [('ransac (reference)', arm(ransac)), ('cnn ransac (reference)', arm(ransac, 'ctx_cnn'))]
+    arms += [(n, arm(c)) for n, c in cfgs.items()]
+    preds, timings, _ = lane_pass(df, prepare, arms)
+    rows = [{'setting': n, **g, **arm_summary(preds[n], gts),
+             'fit_ms_mean': float(np.mean([t['fit'] for t in timings[n]]))} for n, g in zip(cfgs, grid)]
+    best = pick_best(rows, cfg['tune']['valid_tol'])
+    chosen = {k: best[k] for k in ('rho', 'theta_deg', 'threshold', 'min_line_length', 'max_line_gap', 'angle_max_deg')}
+    # CNN candidates with the chosen Hough values (reference only, not used for the choice).
+    c_cnn = cfg_set(base, 'lane.fit.hough', dict(chosen))
+    preds_c, timings_c, _ = lane_pass(df, prepare, [('cnn hough chosen (reference)', arm(c_cnn, 'ctx_cnn'))])
+    refs = [{'setting': n, **arm_summary(p_[n], gts), 'fit_ms_mean': float(np.mean([t['fit'] for t in t_[n]]))}
+            for p_, t_, n in ((preds, timings, 'ransac (reference)'), (preds, timings, 'cnn ransac (reference)'),
+                              (preds_c, timings_c, 'cnn hough chosen (reference)'))]
+    values = {f'lane.fit.hough.{k}': v for k, v in chosen.items()}
+    rule = (f"lowest mae_valid among settings with valid_fraction >= best - {cfg['tune']['valid_tol']}; "
+            'ties keep the earlier grid entry; classical candidates')
+    os.makedirs(out_dir, exist_ok=True)
+    with open(tuned_path(cfg), 'w') as f:
+        yaml.safe_dump({'values': values, 'rule': rule, 'split': 'tusimple val', 'n_images': len(df),
+                        'n_settings': len(grid), 'lane_weights': lane_w,
+                        'note': 'RANSAC, candidate and CNN values are the E1 values (runs/E1/tuned.yaml), unchanged'},
+                       f, sort_keys=False)
+    tab = pd.DataFrame(rows + refs)
+    tab.to_csv(os.path.join(out_dir, 'tune_hough.csv'), index=False)
+    cols = ['setting', 'valid_fraction', 'mae_valid', 'mae_penalized', 'fit_ms_mean']
+    print(tab.sort_values('mae_valid')[cols].head(15).to_string(index=False), '\n')
+    print(tab.tail(3)[cols].to_string(index=False), '\n')
+    print(f'rule: {rule}\nchosen: {chosen}\nwrote {tuned_path(cfg)}')
+    return values
+
+
+def run_e12(cfg: dict, allow_untuned: bool = False) -> dict:
+    """E12: RANSAC vs probabilistic Hough line fit on the same top-view candidates (classical and hard CNN).
+
+    The test pass, metrics, paired BCa CIs and per-tag table are run_e1's (arms switch lane.fit.method via
+    fit_method; e1_pairs adds hough vs ransac with the same candidates). Then two extra sections are appended:
+    a check that the ransac arms reproduce runs/E1/per_image.csv, and a per-level table (runs/challenges/lane_levels.csv).
+    """
+    from rsa import evaluate
+    metrics = run_e1(cfg, allow_untuned=allow_untuned)
+    p, out_dir = cfg['paths'], os.path.join(cfg['paths']['runs'], cfg['name'])
+    per_img = pd.read_csv(os.path.join(out_dir, 'per_image.csv'))
+    extra = []
+    e1_csv = os.path.join(p['runs'], 'E1', 'per_image.csv')
+    if os.path.exists(e1_csv):
+        old, repro = pd.read_csv(e1_csv), []
+        for n in ('classical', 'cnn'):
+            m = per_img[['image_id', f'mae_{n}', f'valid_{n}']].merge(
+                old[['image_id', f'mae_{n}', f'valid_{n}']], on='image_id', suffixes=('', '_E1'))
+            a_, b_ = m[f'mae_{n}'].to_numpy(float), m[f'mae_{n}_E1'].to_numpy(float)
+            same = np.isclose(a_, b_, rtol=0, atol=1e-9) | (np.isnan(a_) & np.isnan(b_))
+            repro.append({'arm': n, 'n': len(m), 'n_mae_mismatch': int((~same).sum()),
+                          'n_valid_mismatch': int((m[f'valid_{n}'].astype(bool) != m[f'valid_{n}_E1'].astype(bool)).sum())})
+        metrics['repro_vs_E1'] = repro
+        extra.append(('RANSAC arms vs runs/E1/per_image.csv (0 mismatches = E1 reproduced)', pd.DataFrame(repro)))
+    lv_csv = os.path.join(p['runs'], 'challenges', 'lane_levels.csv')
+    if os.path.exists(lv_csv):
+        lv = per_img.drop(columns=['tag'], errors='ignore').merge(
+            pd.read_csv(lv_csv)[['image_id', 'level']], on='image_id', how='left')
+        names = metrics['arms']
+        d = lv[lv['has_gt'].astype(bool)].copy()
+        for n in names:
+            d[f'mae_{n}'] = d[f'mae_{n}'].where(d[f'valid_{n}'].astype(bool))
+            d[f'valid_{n}'] = d[f'valid_{n}'].astype(float)
+        cols = ([f'mae_{n}' for n in names] + [c for c in d.columns if c.startswith('mae_diff_') and 'hough' in c]
+                + [f'valid_{n}' for n in names])
+        tab = evaluate.per_tag_table(d, 'level', cols)
+        metrics['per_level'] = tab.to_dict('records')
+        tab.to_csv(os.path.join(out_dir, 'per_level.csv'), index=False)
+        extra.append(('Per challenge level (runs/challenges/lane_levels.csv): MAE valid, paired diffs, valid fraction', tab))
+    evaluate.dump_json(metrics, os.path.join(out_dir, 'metrics.json'))
+    with open(os.path.join(out_dir, 'metrics.md'), 'a') as f:
+        for title, body in extra:
+            f.write(f'\n## {title}\n\n{evaluate.write_markdown_table(body)}\n')
+    return metrics
 
 
 # ---------------------------------------------------------------- E1b: curved lanes and temporal smoothing

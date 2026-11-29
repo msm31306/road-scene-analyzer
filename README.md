@@ -132,6 +132,7 @@ python main.py exp configs/E8.yaml   # distance from the ground-plane homography
 python main.py exp configs/E9.yaml   # Grad-CAM checks
 python main.py exp configs/E10.yaml  # optical flow (synthetic ground truth, real clips, labeled points)
 python main.py exp configs/E11.yaml  # own phone videos (needs annotations/own_lanes)
+python main.py exp configs/E12.yaml  # Hough vs RANSAC line fitting (optional comparison)
 ```
 
 Each config is one complete file. The single changed factor is listed under `arms:`; all other

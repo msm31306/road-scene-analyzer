@@ -1,0 +1,116 @@
+# E12: RANSAC line fit vs probabilistic Hough line fit (cv2.HoughLinesP), same top-view candidates.
+# Complete copy of E1.yaml. Only factor changed between a hough arm and its ransac twin: lane.fit.method.
+# Candidates, peaks, expected_x prior, band window, min_inliers / min_ratio and the evaluation are E1's.
+name: E12
+seed: 0
+device: auto
+paths:
+  tusimple_root: data/tusimple
+  tusimple_train_labels: [label_data_0313.json, label_data_0531.json, label_data_0601.json]
+  tusimple_test_labels: [test_label.json]
+  bdd_images: data/bdd100k/images/100k
+  bdd_labels: {train: data/bdd100k/labels/det_20/det_train.json, val: data/bdd100k/labels/det_20/det_val.json}
+  refs: annotations/ref_signs
+  tusimple_boxes: annotations/tusimple_boxes.csv
+  sign_corners: annotations/sign_corners.json
+  cache: cache
+  splits: splits
+  runs: runs
+  lane_weights: runs/lane_cnn_s0/best.pt
+  object_weights: runs/object_cnn_noaug_s0/best.pt   # E3: no-aug >= aug; E5: + val-tuned logit bias (bias.json)
+camera: configs/camera_tusimple.yaml
+eval_rows: [430, 470, 510, 550, 590, 630, 670, 710]
+
+lane:
+  color: hsv            # gray | hsv
+  filter: gaussian      # gaussian | bilateral
+  gaussian_ksize: 5
+  bilateral: {d: 9, sigma_color: 75, sigma_space: 75}
+  gray_thresh: 180      # gray mode: bright pixel threshold
+  hsv_white: {s_max: 40, v_min: 180}
+  hsv_yellow: {h_min: 15, h_max: 35, s_min: 80, v_min: 100}
+  tophat: {ksize: 15, thresh: 20}
+  edge: sobel           # sobel | canny
+  sobel: {ksize: 3, thresh: 40}
+  canny: {low: 50, high: 150}
+  edge_dilate: 15       # dilate edge map so marking interiors survive the AND with color (5 lost the interior of ~20 px wide near-field paint)
+  patch_filter: false
+  patch: {size: 32, stride: 16, min_candidates: 20, threshold: 0.95, keep_unscored: true}  # keep_unscored: pixels in no scored cell are kept, so an all-ones scorer is an exact identity
+  patch_filter_mode: hard  # hard: keep pixel iff max covering-cell P(lane) > patch.threshold | soft: P(lane)**gamma is evidence weight (lanes.soft_weights)
+  soft: {unscored_weight: 1.0, min_weight: 0.0, gamma: 2}  # soft mode only; tuned on TuSimple val (main.py tune, step 3, 2026-11-26)
+  fit:
+    hist_frac: 0.5      # bottom fraction of the top view used for the column histogram
+    peak_distance: 150  # min lane spacing in top-view px (find_peaks distance)
+    peak_min_height: 10 # min column count for a peak
+    max_peak_width: 40  # max peak width (top-view px, at half prominence): paint is narrow, cracks / shadow edges spread wide
+    expected_x: [142.2, 497.8]  # prior: median train ego boundaries in the top view (camera_tusimple: 0.4/1.8 and 1.4/1.8 of 640 px); null = nearest-to-centre rule
+    window: 40          # +- px around a peak collected for RANSAC
+    residual_threshold: 8.0   # tuned on TuSimple val (full set, with expected_x prior, 2026-11-26)
+    max_trials: 200
+    min_inliers: 100         # tuned on TuSimple val (full set, with expected_x prior, 2026-11-26)
+    min_ratio: 0.3
+    model: line              # line: x = a*y + b | quadratic: x = a*y^2 + b*y + c (top view); E1b arms switch it
+    quad_max_abs_a: 7.5e-05  # quadratic only: |a| cap (bend over the 720-row top view = |a|*720^2/4 ~ 10 px), else line fallback; tuned on val (runs/E1b/tuned.yaml)
+    quad_min_span: 0.3       # quadratic only: inlier rows must span >= this fraction of the top-view height, else line fallback; tuned on val
+    method: ransac           # ransac (default; absent = ransac) | hough (lanes.hough_line); E12 arms switch it
+    hough: {rho: 1, theta_deg: 1, threshold: 30, min_line_length: 10, max_line_gap: 5, angle_max_deg: 20}  # hough only (cv2.HoughLinesP + angle limit from vertical); tuned on val (runs/E12/tuned.yaml)
+  temporal: {q: 4.0, r: 16.0, gate_px: 20.0, reacq_k: 3, reacq_tol: 0.25, max_miss: 5}  # temporal lane arms only (lanes.sequence_step: E1b, E7, video); Kalman noise px^2, bottom-x gate px; q, gate_px, reacq_k tuned on val
+
+patches:                # lane patch export (data.lane_patches)
+  label_thickness: 10
+  min_marking_pixels: 15  # k: top-hat bright pixels required for a positive cell
+  neg_per_image: 60
+  hard_neg_frac: 0.3
+  stride: 32
+  max_pos_per_image: 30   # cap positives per frame (cache size, balance)
+
+splits:                 # TuSimple split grouping (data.tusimple_groups)
+  block_size: 20        # consecutive clips of one drive folder per group; verify against real clip names
+
+object:
+  classes: [background, car, bus, motorcycle]
+  crop: 64
+  pad: 0.10
+  min_short_side: 24
+  car_cap: 3000
+  background_per_image: 1
+  hard_bg_per_image: 1      # crops centered on traffic signs / lights (hard negatives)
+
+sign:
+  model: homography     # homography | affine
+  nfeatures: 2000
+  ratio: 0.75
+  ransac_thresh: 5.0
+  min_inliers: 10
+  e4: {n_per_ref: 10, strengths: [mild, strong]}
+  success_norm: 0.03    # success = matched AND mean corner error / true sign diagonal < this; 3% of the diagonal (~11 px on a 300x200 sign) is an outline that visibly sits on the sign, and is size independent so it transfers to real photos
+  success_px: 10.0      # same in absolute px (scene frame), kept for comparison only
+  max_ref_side: 600     # load_references downscales larger reference photos (speed, scale match with road scenes)
+
+# patience 30 = no early stop: the cosine LR schedule assumes the full run. With patience 5 the object CNN
+# stopped at epoch ~9 while LR was still high and val F1 swung +-0.1 between epochs (seen 2026-11-25).
+train:                  # used by models trained inside this experiment
+  lane_cnn: {model: lane_cnn, data: lane_patches, epochs: 30, batch: 128, lr: 0.001, weight_decay: 0.0001, patience: 30, augment: false, seed: 0}
+
+# E12 arms: E1's classical and cnn (hard) arms with RANSAC, and the same two with Hough (fit_method sets
+# lane.fit.method). Paired CIs (main.e1_pairs): each arm vs classical, and each hough arm vs its ransac twin.
+arms:
+  - {name: classical, patch_filter: false, fit_method: ransac}
+  - {name: cnn, patch_filter: true, patch_filter_mode: hard, fit_method: ransac}
+  - {name: classical_hough, patch_filter: false, fit_method: hough}
+  - {name: cnn_hough, patch_filter: true, patch_filter_mode: hard, fit_method: hough}
+
+bootstrap: {n_resamples: 10000, confidence: 0.95}
+
+# Validation-only tuning grids (python main.py tune). Defaults first: ties keep the earlier entry.
+tune:
+  residual_threshold: [8.0, 4.0, 12.0]
+  min_inliers: [50, 30, 100]
+  patch_threshold: [0.5, 0.3, 0.4, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95]
+  valid_tol: 0.02
+  # E12 Hough grid (python main.py tune configs/E12.yaml): full product, classical candidates, val only.
+  # Grid 1 had min_line_length [40, 20, 80], max_line_gap [20, 5, 60]; its choice sat at both edges (20, 60),
+  # so 10 and 120 were appended (val only; runs/E12/tune_hough_grid1.csv keeps grid 1).
+  hough: {threshold: [30, 15, 60], min_line_length: [40, 20, 80, 10], max_line_gap: [20, 5, 60, 120], angle_max_deg: [20, 35],
+          rho_theta: [[1, 1], [2, 2]]}
+preproc: {colors: [gray, hsv], filters: [gaussian, bilateral], tol_px: 5.0}

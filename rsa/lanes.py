@@ -437,6 +437,77 @@ def _robust_fit(ctx, p, cfg, model):
     return lane, inl, sel
 
 
+def hough_line(top_mask_side, cfg):
+    """Probabilistic Hough fit of x = m * y + b on ONE side's band mask. TOP frame (E12).
+
+    Input: uint8 mask holding only the candidate pixels of this side's band (0/255), cfg with
+    lane.fit.hough {rho, theta_deg, threshold, min_line_length, max_line_gap, angle_max_deg}.
+    Steps: cv2.HoughLinesP -> keep segments within angle_max_deg of vertical (lanes are near-vertical
+    in the top view) -> each kept segment's line gets a length-weighted vote: the summed length of the
+    segments whose two endpoints lie within lane.fit.residual_threshold px of it (the dashes of one marking;
+    the same tolerance RANSAC uses for inliers) -> the segments supporting the top-voted line are chosen
+    -> least squares x = m*y + b on their endpoints, each endpoint weighted by its segment length ->
+    re-select the segments near that line and refit once (corrects a seed slanted across a wide dash).
+    Output: ((m, b), info) or (None, info) with info['reason'] = 'hough_no_line' when no segment passes.
+    Weights (soft mode) are not used: Hough votes on the binary band.
+    """
+    fc = cfg['lane']['fit']
+    hc = fc['hough']
+    segs = cv2.HoughLinesP(top_mask_side, float(hc['rho']), np.deg2rad(float(hc['theta_deg'])),
+                           int(hc['threshold']), minLineLength=float(hc['min_line_length']),
+                           maxLineGap=float(hc['max_line_gap']))
+    info = {'n_segments': 0 if segs is None else len(segs), 'n_chosen': 0, 'reason': None}
+    if segs is not None:
+        x1, y1, x2, y2 = segs.reshape(-1, 4).astype(np.float64).T
+        length = np.hypot(x2 - x1, y2 - y1)
+        keep = (np.degrees(np.arctan2(np.abs(x2 - x1), np.abs(y2 - y1))) <= float(hc['angle_max_deg'])) & (y1 != y2)
+        if keep.any():
+            x1, y1, x2, y2, length = x1[keep], y1[keep], x2[keep], y2[keep], length[keep]
+            tol = float(fc['residual_threshold'])
+            ex, ey = np.stack([x1, x2], 1), np.stack([y1, y2], 1)       # (n, 2) endpoints
+            near = lambda m_, b_: (np.abs(ex - (m_ * ey + b_)) <= tol).all(axis=-1)   # both endpoints within tol
+            m0 = (x2 - x1) / (y2 - y1)
+            b0 = x1 - m0 * y1
+            votes = near(m0[:, None, None], b0[:, None, None]) @ length             # (n,) summed supporting length
+            chosen = near(m0[np.argmax(votes)], b0[np.argmax(votes)])
+            w = np.sqrt(np.stack([length, length], 1))   # polyfit weights residuals: sqrt -> length-weighted squares
+            fit_ = lambda c: np.polyfit(ey[c].ravel(), ex[c].ravel(), 1, w=w[c].ravel())
+            m, b = fit_(chosen)
+            again = near(m, b)                           # re-select with the fitted line, refit once
+            if again.any() and (again != chosen).any():
+                chosen = again
+                m, b = fit_(chosen)
+            info['n_chosen'] = int(chosen.sum())
+            return (float(m), float(b)), info
+    info['reason'] = 'hough_no_line'
+    return None, info
+
+
+def _hough_fit(ctx, p, cfg):
+    """Same band logic as _robust_fit with hough_line in place of RANSAC: Hough on the candidates within
+    +-window of peak p, then once more within +-window of that first line. Inliers of the final line are
+    the band points within residual_threshold of it (used for min_inliers / min_ratio exactly as RANSAC).
+    Returns (lane | None, inlier mask | None, sel bool mask over the context points)."""
+    fc = cfg['lane']['fit']
+    ys_all, xs_all = ctx['ys'], ctx['xs']
+
+    def band(sel):
+        m = np.zeros((ctx['h'], ctx['w']), np.uint8)
+        m[ys_all[sel], xs_all[sel]] = 255
+        return m
+
+    sel = np.abs(xs_all - p) <= fc['window']
+    lane, _ = hough_line(band(sel), cfg)
+    if lane is None:
+        return None, None, sel
+    sel2 = np.abs(xs_all - lane_x(lane, ys_all)) <= fc['window']
+    lane2, _ = hough_line(band(sel2), cfg)
+    if lane2 is not None:
+        lane, sel = lane2, sel2
+    inl = np.abs(xs_all[sel] - lane_x(lane, ys_all[sel])) <= float(fc['residual_threshold'])
+    return lane, inl, sel
+
+
 def fit_side(ctx, p, cfg):
     """Fit one ego boundary from chosen peak p (None = no peak). TOP frame.
 
@@ -451,6 +522,9 @@ def fit_side(ctx, p, cfg):
         inlier rows must span >= lane.fit.quad_min_span of the top-view height. Why: inliers only
           in the near field fix the curvature badly, and the far field is then pure extrapolation.
     Then min_inliers / min_ratio as before (on weight sums in soft mode).
+    lane.fit.method (E12): 'ransac' (default, also when the key is absent) or 'hough' (_hough_fit: same band,
+    same min_inliers / min_ratio on the band points within residual_threshold of the Hough line; failure
+    reason 'hough_no_line'). Peak picking does not depend on the method.
     """
     fc = cfg['lane']['fit']
     model = fc.get('model', 'line')
@@ -466,7 +540,16 @@ def fit_side(ctx, p, cfg):
         return float(ws_all[sel].sum()) if inl is None else float(ws_all[sel][inl].sum())
 
     lane, inl, sel = None, None, None
-    if model == 'quadratic':
+    method = fc.get('method', 'ransac')      # E12: absent = ransac, the code path below is unchanged
+    fail = 'ransac_failed'
+    if method == 'hough':
+        if model != 'line':
+            raise ValueError("cfg lane.fit.method 'hough' fits lines only; set lane.fit.model: line")
+        lane, inl, sel = _hough_fit(ctx, p, cfg)
+        fail = 'hough_no_line'
+    elif method != 'ransac':
+        raise ValueError(f"cfg lane.fit.method must be 'ransac' or 'hough', got {method!r}")
+    elif model == 'quadratic':
         lane, inl, sel = _robust_fit(ctx, p, cfg, 'quadratic')
         if lane is None:
             si['quad_fallback'] = 'ransac_failed'
@@ -481,11 +564,11 @@ def fit_side(ctx, p, cfg):
                 lane = None
     elif model != 'line':
         raise ValueError(f"cfg lane.fit.model must be 'line' or 'quadratic', got {model!r}")
-    if lane is None:
+    if lane is None and method == 'ransac':
         lane, inl, sel = _robust_fit(ctx, p, cfg, 'line')
     if lane is None:
         si['n_points'] = mass(sel)
-        si['reason'] = 'ransac_failed'
+        si['reason'] = fail
         return None, si
     si['model'] = lane_model_name(lane)
     si['n_points'] = mass(sel)
@@ -890,6 +973,8 @@ def fit_cached(ctx, p, cfg, cache):
     with different models or quadratic guards never share an entry; one cache per frame and mask."""
     fc = cfg['lane']['fit']
     key = (p, fc.get('model', 'line'), fc.get('quad_max_abs_a'), fc.get('quad_min_span'))
+    if fc.get('method', 'ransac') == 'hough':          # E12; ransac keys stay as before
+        key += ('hough', tuple(sorted(fc['hough'].items())))
     if key not in cache:
         s = time.perf_counter()
         res = fit_side(ctx, p, cfg)

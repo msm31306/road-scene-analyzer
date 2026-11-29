@@ -169,6 +169,8 @@ def export(fr, image, out_dir) -> dict      # writes {id}_overlay.png, {id}_topv
 
 E1c (optional, `lane.temporal`): `sequence_step` / `track_step` / `track_lanes` accept keys assoc (side|nearest), init_tol, swap_centre, swap_margin, gate_sigma, reacq_mode (both_shift|side), implied_side, width_source (calibrated|tracked); absent or default = E1b behaviour. `track_lanes` gains optional `w=`; the track dict adds n_swapped, side_reacq, cal_prev, width.
 
+E12 (optional, `lane.fit.method: ransac | hough`, absent = ransac unchanged): `hough_line(top_mask_side, cfg) -> ((m, b) | None, info)` runs cv2.HoughLinesP on one side's band mask with lane.fit.hough {rho, theta_deg, threshold, min_line_length, max_line_gap, angle_max_deg}; segments beyond angle_max_deg from vertical are dropped; each segment's line is voted by the summed length of segments within residual_threshold; the top line's supporters get a length-weighted least-squares fit, re-selected and refitted once. `_hough_fit` uses the same two-pass band and min_inliers / min_ratio checks as `_robust_fit`; failure reason 'hough_no_line'. Line model only, ignores soft weights. main.run_e1 arms accept fit_method.
+
 ## rsa/ldw.py, rsa/tracking.py, rsa/video.py  (phase 3: lane-departure warning, video mode; E7)
 
 ```python

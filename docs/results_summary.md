@@ -304,3 +304,17 @@ Valid fraction rises by construction (implied side always outputs two lanes), so
 Why validation could not catch it: the val split has only 2 lane-change frames, so the choice was driven by the common case. Lesson for the report: a tuning split must contain the failure mode you are tuning for.
 Ablations replayed on the same test pass (defined before looking at test, not used for any choice): implied side alone on E1b gives penalized -1.19 [-1.73, -0.71] overall and -15.0 [-32.6, -4.5] on lane changes; it is the one helpful piece but cannot be adopted from test results.
 E7 with the E1c arm: offset MAE 0.063 m vs 0.057 m, warning F1 0.879 vs 0.882. Runtime 69 ms/frame vs about 40 ms for E1b (machine shared at the time).
+
+## E12: Hough vs RANSAC line fitting (optional comparison; `runs/E12/metrics.md`, `configs/E12.yaml`)
+
+Only `lane.fit.method` changes: same top-view candidates, peak picking with the expected_x prior, per-side band and min_inliers / min_ratio checks. Hough (cv2.HoughLinesP, segments within 20 deg of vertical, length-weighted vote, least-squares line on the supporters) tuned on the 560 validation frames with pick_best (192 settings, classical candidates): rho 1, theta 1 deg, threshold 30, minLineLength 10, maxLineGap 5. The RANSAC arms reproduce E1 exactly. Test, run once:
+
+| arm | valid | MAE valid (px) | penalized MAE (px) | fit ms |
+|---|---|---|---|---|
+| classical RANSAC | 0.956 | 14.11 | 21.49 | 15.8 |
+| classical Hough | 0.947 | 12.07 | 21.14 | 7.4 |
+| cnn RANSAC | 0.954 | 13.43 | 20.71 | 15.4 |
+| cnn Hough | 0.939 | 10.74 | 20.73 | 7.2 |
+
+Paired Hough minus RANSAC (95% BCa CI): classical MAE both valid -0.59 [-0.81, -0.39], valid -0.009 [-0.014, -0.004], penalized -0.35 [-1.08, +0.34]; cnn MAE -0.34 [-0.58, -0.13], valid -0.015 [-0.021, -0.011], penalized +0.03 [-0.62, +0.67].
+Hough is slightly more accurate where both fit and about twice as fast in the fit step, but refuses more frames (on those, RANSAC's MAE was already about 130 px). Penalized MAE shows no difference, so neither fitter wins; RANSAC stays the default (the brief asks for it and it reaches more frames). Most of the headline gap (14.11 vs 12.07) is which frames count as valid; the paired gain is 0.59 px. Caveat: minLineLength and maxLineGap are at the edge of the widened validation grid.

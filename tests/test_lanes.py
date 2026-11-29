@@ -573,3 +573,104 @@ def test_side_reacquire_needs_k_stable_frames_outside_the_gate():
         track, info = lanes.track_step(track, old, cal, cfg, 720, 640)
         assert info['left'] == ('reacquired' if i == k else 'update'), i
     assert abs(_bottom(track, cfg)['left'] - 220) < 1e-6 and info['right'] == 'update'
+
+
+# ---------------------------------------------------------------- E12: RANSAC vs probabilistic Hough line fit
+
+E12_HOUGH = {'rho': 1, 'theta_deg': 1, 'threshold': 30, 'min_line_length': 40, 'max_line_gap': 20, 'angle_max_deg': 20}
+
+
+def _hough_cfg(**h):
+    c = copy.deepcopy(CFG)
+    c['lane']['fit']['method'] = 'hough'
+    c['lane']['fit']['hough'] = {**E12_HOUGH, **h}
+    return c
+
+
+def _dashed_top_mask(lines, h=720, w=640, half=3, noise=0.0, seed=0):
+    """Top-view mask with dashed lines x = m*y + b (60 px dash, 60 px gap), optional salt noise."""
+    m = np.zeros((h, w), np.uint8)
+    for a, b in lines:
+        for y in range(h):
+            if (y // 60) % 2 == 0:
+                x = int(round(a * y + b))
+                m[y, max(0, x - half):x + half + 1] = 255
+    if noise:
+        m[np.random.default_rng(seed).random((h, w)) < noise] = 255
+    return m
+
+
+def test_default_fit_method_is_ransac_bit_for_bit():
+    """No lane.fit.method key, and method: ransac with hough keys present, give identical fits and infos
+    (E12's ransac arms must reproduce E1)."""
+    for img in (make_road(), make_mixed_road()[0]):
+        top = lanes.run_lanes(img, CAM, cfg_with(patch_filter=False))['top_mask']
+        base = copy.deepcopy(CFG)
+        base['lane']['fit'].pop('method', None)
+        explicit = _hough_cfg()
+        explicit['lane']['fit']['method'] = 'ransac'
+        assert lanes.fit(top, base) == lanes.fit(top, explicit)
+    m = _dashed_top_mask([(0.05, 140.0), (-0.03, 500.0)], noise=0.01)
+    assert lanes.fit(m, base) == lanes.fit(m, explicit)
+
+
+def test_hough_recovers_synthetic_dashed_lines():
+    m = _dashed_top_mask([(0.05, 140.0), (-0.03, 500.0)], noise=0.005)
+    ln, status, info = lanes.fit(m, _hough_cfg())
+    assert status == 'ok'
+    ys = np.arange(0, 720, 40)
+    assert np.abs(lanes.lane_x(ln['left'], ys) - (0.05 * ys + 140)).max() < 3
+    assert np.abs(lanes.lane_x(ln['right'], ys) - (-0.03 * ys + 500)).max() < 3
+    assert info['left']['model'] == 'line' and info['left']['reason'] is None
+    assert lanes.fit(m, _hough_cfg()) == (ln, status, info)          # deterministic (OpenCV's fixed PPHT seed)
+    # hough_line directly: one clean vertical line
+    one = _dashed_top_mask([(0.0, 300.0)], half=0)
+    lane, hi = lanes.hough_line(one, _hough_cfg())
+    assert lane is not None and abs(lane[0]) < 1e-6 and abs(lane[1] - 300) < 1e-6 and hi['n_chosen'] >= 2
+
+
+def test_hough_reports_failure_on_empty_or_sparse_mask():
+    c = _hough_cfg()
+    lane, hi = lanes.hough_line(np.zeros((720, 640), np.uint8), c)
+    assert lane is None and hi['reason'] == 'hough_no_line'
+    sparse = _dashed_top_mask([], noise=0.002)
+    lane, hi = lanes.hough_line(sparse, c)
+    assert lane is None and hi['reason'] == 'hough_no_line'
+    # side level: a peak exists (a short column of dots far apart) but no segment passes -> hough_no_line
+    m = np.zeros((720, 640), np.uint8)
+    m[360::25, 140] = 255
+    m[:, 500] = 255
+    ctx = lanes.fit_context(m, c)
+    lane, si = lanes.fit_side(ctx, 140, c)
+    assert lane is None and si['reason'] == 'hough_no_line'
+    assert lanes.fit_side(ctx, 500, c)[0] is not None
+    # a horizontal bar fails the angle limit
+    bar = np.zeros((720, 640), np.uint8)
+    bar[400:403, 100:400] = 255
+    assert lanes.hough_line(bar, c)[0] is None
+    with pytest.raises(ValueError):
+        bad = _hough_cfg()
+        bad['lane']['fit']['method'] = 'houghp'
+        lanes.fit(m, bad)
+
+
+def test_e12_config_is_e1_plus_hough_keys_and_pairs():
+    """E12.yaml = E1.yaml + lane.fit.method / lane.fit.hough / tune.hough, same values elsewhere; e1_pairs adds
+    each hough arm vs its ransac twin and leaves the E1 pairs unchanged."""
+    import main
+    with open(os.path.join(ROOT, 'configs', 'E12.yaml')) as f:
+        e12 = yaml.safe_load(f)
+    assert e12['name'] == 'E12' and e12['lane']['fit']['method'] == 'ransac'
+    for k in ('name', 'arms', 'tune'):
+        e12.pop(k)
+    e1 = copy.deepcopy(CFG)
+    for k in ('name', 'arms', 'tune'):
+        e1.pop(k)
+    for k in ('method', 'hough'):
+        e12['lane']['fit'].pop(k)
+    assert e12 == e1
+    with open(os.path.join(ROOT, 'configs', 'E12.yaml')) as f:
+        arms = yaml.safe_load(f)['arms']
+    assert main.e1_pairs(arms) == [('classical', 'cnn'), ('classical', 'classical_hough'), ('classical', 'cnn_hough'),
+                                   ('cnn', 'cnn_hough')]
+    assert main.e1_pairs(CFG['arms']) == [('classical', 'cnn'), ('classical', 'cnn_soft'), ('cnn', 'cnn_soft')]

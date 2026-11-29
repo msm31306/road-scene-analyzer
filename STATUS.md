@@ -9,13 +9,13 @@ Last update: 2026-11-29. Phases 1 to 3 done; E10 optical flow, E1c lane-change t
 - Phase 1 and 2: `runs/E1b` (curved lanes + temporal smoothing), `runs/E5` (class bias), `runs/E6` (calibration), `runs/significance.md`.
 - E2, E3, E4: `runs/E2|E3|E4/metrics.md`. Learning curves: `runs/<run>/curves.png`.
 - Phase 3: `runs/E7` (lane departure), `runs/E8` (distance), `runs/E9` (Grad-CAM).
-- Later: `runs/E10` (optical flow), `runs/E1c` (lane-change tracker, `vs_E1b.md`), `runs/E1_preproc` (gray/HSV x filters), `runs/challenges` (easy/moderate/difficult), `runs/run_details.md`.
+- Later: `runs/E10` (optical flow), `runs/E1c` (lane-change tracker, `vs_E1b.md`), `runs/E1_preproc` (gray/HSV x filters), `runs/challenges` (easy/moderate/difficult), `runs/run_details.md`, `runs/E12` (Hough vs RANSAC).
 
 ## Use it
 ```bash
 cd "/Users/macstoreeg/cv final project "
 .venv/bin/python app.py                 # GUI, fully automatic on upload (Image and Video tabs)
-.venv/bin/python -m pytest tests -q     # 268 tests
+.venv/bin/python -m pytest tests -q     # 272 tests
 .venv/bin/python main.py exp configs/E1.yaml
 ```
 - Image tab: drop a photo. The box table has a distance column: metres only for a 1280x720 dash-cam frame
