@@ -120,6 +120,20 @@ python main.py exp configs/E3.yaml   # object CNN without vs with affine augment
 python main.py exp configs/E4.yaml   # affine vs homography sign matching, mild vs strong warps
 ```
 
+Further experiments (same command, one config each; results in `docs/results_summary.md`):
+
+```bash
+python main.py exp configs/E1b.yaml  # curved lanes and Kalman smoothing over the clip (final lane method)
+python main.py exp configs/E1c.yaml  # lane-change tracker options (negative result)
+python main.py exp configs/E5.yaml   # val-tuned logit bias for motorcycle and bus
+python main.py exp configs/E6.yaml   # temperature scaling (calibration)
+python main.py exp configs/E7.yaml   # lane-departure warning
+python main.py exp configs/E8.yaml   # distance from the ground-plane homography
+python main.py exp configs/E9.yaml   # Grad-CAM checks
+python main.py exp configs/E10.yaml  # optical flow (synthetic ground truth, real clips, labeled points)
+python main.py exp configs/E11.yaml  # own phone videos (needs annotations/own_lanes)
+```
+
 Each config is one complete file. The single changed factor is listed under `arms:`; all other
 keys are identical between arms. Each experiment trains what is missing, evaluates on the fixed
 test split, and writes `runs/<E>/metrics.json` and `runs/<E>/metrics.md`:

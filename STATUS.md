@@ -1,6 +1,6 @@
 # Status (updated by Claude at each milestone)
 
-Last update: 2026-11-26 (Cairo time). Phase 3 done (video + tracking, lane departure E7, distance E8, Grad-CAM E9, GUI wired); waiting for Omar's check-in. Nothing is running.
+Last update: 2026-11-29. Phases 1 to 3 done; E10 optical flow, E1c lane-change tracker (negative result, E1b stays final), challenge and difficulty breakdown, preprocessing comparison done. Report drafted (Claude Doc), slides built locally (`tools/make_slides.py`, deck and dataset-frame figures not in git). E11 own-data tooling ready, waiting for footage.
 
 ## Results
 - Summary for the report: `docs/results_summary.md` (all tables, data counts, limitations).
@@ -8,12 +8,14 @@ Last update: 2026-11-26 (Cairo time). Phase 3 done (video + tracking, lane depar
 - E1: `runs/E1/metrics.md` (final, calibrated lane prior) and `runs/E1_ablation_nearest_center/metrics.md`.
 - Phase 1 and 2: `runs/E1b` (curved lanes + temporal smoothing), `runs/E5` (class bias), `runs/E6` (calibration), `runs/significance.md`.
 - E2, E3, E4: `runs/E2|E3|E4/metrics.md`. Learning curves: `runs/<run>/curves.png`.
+- Phase 3: `runs/E7` (lane departure), `runs/E8` (distance), `runs/E9` (Grad-CAM).
+- Later: `runs/E10` (optical flow), `runs/E1c` (lane-change tracker, `vs_E1b.md`), `runs/E1_preproc` (gray/HSV x filters), `runs/challenges` (easy/moderate/difficult), `runs/run_details.md`.
 
 ## Use it
 ```bash
 cd "/Users/macstoreeg/cv final project "
 .venv/bin/python app.py                 # GUI, fully automatic on upload (Image and Video tabs)
-.venv/bin/python -m pytest tests -q     # 232 tests
+.venv/bin/python -m pytest tests -q     # 268 tests
 .venv/bin/python main.py exp configs/E1.yaml
 ```
 - Image tab: drop a photo. The box table has a distance column: metres only for a 1280x720 dash-cam frame
@@ -26,4 +28,7 @@ cd "/Users/macstoreeg/cv final project "
 
 ## Still owned by the team
 - Write the report and slides (the brief forbids an LLM producing the whole project); fill the TODO column in `AI_USAGE.md`.
-- Optionally replace substitutes: hand-label TuSimple boxes, own sign photos.
+- Label the remaining 9 optical-flow clips (`tools/label_points.py`), then rerun E10.
+- Film own drives and label 30+ frames (`tools/own_data.py`, `tools/label_lanes.py`), then run E11.
+- Fill the contributions sections in the report and slides.
+- Optionally replace substitutes: own sign photos.
