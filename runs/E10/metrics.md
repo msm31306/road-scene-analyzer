@@ -348,4 +348,64 @@ Synthetic: 28 real TuSimple frames (frame 1 of every 100th clip of the sorted te
 
 ## Manual labels (clicked points, tools/label_points.py)
 
-pending manual labels: 0 of 10 label files found in annotations/flow_points. Make them with `python tools/label_points.py --config configs/E10.yaml --clip <i>` for i = 0..9, then rerun `python main.py exp configs/E10.yaml`.
+| arm | gap | n | lost | drifted | fail | epe_mean | epe_median |
+|---|---|---|---|---|---|---|---|
+| lk_fb | 4 | 80 | 0.025 | 0.050 | 0.075 | 4.063 | 1.448 |
+| lk_fb | 9 | 72 | 0.028 | 0.056 | 0.083 | 9.649 | 1.684 |
+| lk_fb | 14 | 72 | 0.042 | 0.153 | 0.194 | 11.977 | 1.777 |
+| lk_fb | 19 | 72 | 0.056 | 0.139 | 0.194 | 14.691 | 1.996 |
+| lk_nofb | 4 | 80 | 0.013 | 0.050 | 0.062 | 4.058 | 1.452 |
+| lk_nofb | 9 | 72 | 0.014 | 0.056 | 0.069 | 9.588 | 1.694 |
+| lk_nofb | 14 | 72 | 0.028 | 0.167 | 0.194 | 11.988 | 1.791 |
+| lk_nofb | 19 | 72 | 0.042 | 0.153 | 0.194 | 14.890 | 2.003 |
+| lk_ego_init | 4 | 80 | 0.025 | 0.050 | 0.075 | 4.063 | 1.448 |
+| lk_ego_init | 9 | 72 | 0.028 | 0.056 | 0.083 | 9.649 | 1.684 |
+| lk_ego_init | 14 | 72 | 0.042 | 0.153 | 0.194 | 11.977 | 1.778 |
+| lk_ego_init | 19 | 72 | 0.056 | 0.139 | 0.194 | 14.691 | 1.995 |
+| ego_h | 4 | 80 | 0.013 | 0.312 | 0.325 | 21.186 | 8.736 |
+| ego_h | 9 | 72 | 0.014 | 0.625 | 0.639 | 23.124 | 16.233 |
+| ego_h | 14 | 72 | 0.028 | 0.722 | 0.750 | 31.780 | 24.437 |
+| ego_h | 19 | 72 | 0.042 | 0.764 | 0.806 | 40.882 | 32.920 |
+| const | 4 | 80 | 0.000 | 0.525 | 0.525 | 12.623 | 11.113 |
+| const | 9 | 72 | 0.000 | 0.625 | 0.625 | 23.591 | 12.649 |
+| const | 14 | 72 | 0.000 | 0.694 | 0.694 | 37.078 | 13.892 |
+| const | 19 | 72 | 0.000 | 0.847 | 0.847 | 55.494 | 28.377 |
+
+
+## Manual labels: paired bootstrap over clips, lk_fb minus other arm
+
+| gap | comparison | metric | mean | low | high | n_units |
+|---|---|---|---|---|---|---|
+| 4 | lk_fb - lk_nofb | fail | 0.013 | 0.000 | 0.054 | 10 |
+| 4 | lk_fb - lk_nofb | epe_on_lk | 0.000 | 0.000 | 0.000 | 10 |
+| 4 | lk_fb - lk_ego_init | fail | 0.000 | 0.000 | 0.000 | 10 |
+| 4 | lk_fb - lk_ego_init | epe_on_lk | 0.000 | -0.000 | 0.000 | 10 |
+| 4 | lk_fb - ego_h | fail | -0.250 | -0.550 | -0.050 | 10 |
+| 4 | lk_fb - ego_h | epe_on_lk | -16.902 | -60.158 | -4.100 | 10 |
+| 4 | lk_fb - const | fail | -0.450 | -0.762 | -0.138 | 10 |
+| 4 | lk_fb - const | epe_on_lk | -7.890 | -16.515 | 0.773 | 10 |
+| 9 | lk_fb - lk_nofb | fail | 0.014 | 0.000 | 0.056 | 9 |
+| 9 | lk_fb - lk_nofb | epe_on_lk | 0.000 | 0.000 | 0.000 | 9 |
+| 9 | lk_fb - lk_ego_init | fail | 0.000 | 0.000 | 0.000 | 9 |
+| 9 | lk_fb - lk_ego_init | epe_on_lk | -0.000 | -0.000 | -0.000 | 9 |
+| 9 | lk_fb - ego_h | fail | -0.556 | -0.861 | -0.236 | 9 |
+| 9 | lk_fb - ego_h | epe_on_lk | -13.346 | -24.464 | -6.341 | 9 |
+| 9 | lk_fb - const | fail | -0.542 | -0.847 | -0.222 | 9 |
+| 9 | lk_fb - const | epe_on_lk | -12.274 | -35.558 | 10.373 | 9 |
+| 14 | lk_fb - lk_nofb | fail | 0.000 | 0.000 | 0.000 | 9 |
+| 14 | lk_fb - lk_nofb | epe_on_lk | 0.000 | 0.000 | 0.000 | 9 |
+| 14 | lk_fb - lk_ego_init | fail | 0.000 | 0.000 | 0.000 | 9 |
+| 14 | lk_fb - lk_ego_init | epe_on_lk | -0.000 | -0.000 | 0.000 | 9 |
+| 14 | lk_fb - ego_h | fail | -0.556 | -0.889 | -0.222 | 9 |
+| 14 | lk_fb - ego_h | epe_on_lk | -19.123 | -40.726 | -9.632 | 9 |
+| 14 | lk_fb - const | fail | -0.500 | -0.806 | -0.222 | 9 |
+| 14 | lk_fb - const | epe_on_lk | -21.641 | -67.829 | 9.647 | 9 |
+| 19 | lk_fb - lk_nofb | fail | 0.000 | 0.000 | 0.000 | 9 |
+| 19 | lk_fb - lk_nofb | epe_on_lk | 0.000 | 0.000 | 0.000 | 9 |
+| 19 | lk_fb - lk_ego_init | fail | 0.000 | 0.000 | 0.000 | 9 |
+| 19 | lk_fb - lk_ego_init | epe_on_lk | -0.000 | -0.000 | 0.000 | 9 |
+| 19 | lk_fb - ego_h | fail | -0.611 | -0.889 | -0.306 | 9 |
+| 19 | lk_fb - ego_h | epe_on_lk | -23.621 | -55.972 | -4.837 | 9 |
+| 19 | lk_fb - const | fail | -0.653 | -0.889 | -0.333 | 9 |
+| 19 | lk_fb - const | epe_on_lk | -35.824 | -112.897 | 3.344 | 9 |
+

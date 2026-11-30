@@ -348,7 +348,7 @@ bullets(s, 7.5, 1.6, 5.3, 5.2, [('Optical flow:', 'Lucas-Kanade + forward-backwa
                                  'vehicle boxes'),
                                 ('Tracking:', 'our SORT-style tracker; label flips 6.1% \u2192 1.0%'),
                                 ('Lane departure:', 'offset error 0.057 m, warning F1 0.88'),
-                                ('Pending:', 'comparison with hand-labeled points')], size=14)
+                                ('Vs 80 clicked points:', 'LK fails on 19% after 19 frames (median 2 px), one road homography on 81%')], size=14)
 footer(s, 'Synthetic check: LK keeps 95 to 98% of points within 10 px over 20 frames; standing still fails 94 to 98%.')
 
 # 12 Grad-CAM and calibration -----------------------------------------------------------------

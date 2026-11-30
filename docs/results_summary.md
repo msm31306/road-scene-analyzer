@@ -282,10 +282,21 @@ Synthetic sequences (28 TuSimple frames x 5 motions, warped by known homographie
 | yaw | 0.021 / 0.06 | 1.000 | -0.979 [-0.983, -0.972] |
 | shake | 0.043 / 0.04 | 0.000 | +0.043 [+0.034, +0.054] |
 
-The ego-homography-only baseline wins on synthetic data by construction (the true motion is one homography), so this part only validates the tracker; the comparison with manually labeled points (real moving cars, parallax) is pending: the team labels 10 rule-chosen clips with `tools/label_points.py`.
+The ego-homography-only baseline wins on synthetic data by construction (the true motion is one homography), so this part only validates the tracker; the comparison with manually labeled points follows below.
 The FB check removes drift (fast forward: mean error 2.56 vs 3.06 px) at the cost of a few correct tracks; 13 of 3,414 kept fast-forward points still drifted, 9 on lane paint (repeated-dash aliasing).
 Real clips (10 rule-chosen test clips): 39% [30, 47] of frame-1 corners survive to frame 20; 92% of road vectors point away from the vanishing point (forward camera motion); ego residual 0.74 px on the road vs 6.97 px above it (parallax) and +2.11 px [1.10, 4.27] more inside vehicle boxes (moving cars).
 Lost points: left the frame 59%, large motion or blur in the near field 34%, guardrail repeats and parallax 5%, moving cars 1.4%, occlusion by a vehicle 0.2%, low-texture road 0.1% (rule-based causes, not ground truth).
+
+Manual labels (10 rule-chosen test clips, 8 points each clicked on frames 1, 5, 10, 15, 20 by one team member, 80 points; fail = lost or more than 10 px from the click; tracking starts from the frame-1 click):
+
+| method | fail, 4 frames | fail, 19 frames | median error, 19 frames (px) |
+|---|---|---|---|
+| LK + FB check | 0.075 | 0.194 | 2.0 |
+| LK, no FB check | 0.062 | 0.194 | 2.0 |
+| ego homography only | 0.325 | 0.806 | 32.9 |
+| constant position | 0.525 | 0.847 | 28.4 |
+
+Paired over clips (95% bootstrap CI, LK + FB minus other): at 19 frames fail -0.61 [-0.89, -0.31] vs ego homography and -0.65 [-0.89, -0.33] vs constant position; mean error on the points LK keeps -23.6 px [-56.0, -4.8] vs ego homography. The FB check makes no measurable difference on these points (fail +0.00 at 19 frames; it drops 1 more point at 4 frames). Unlike the synthetic sequences, one road-plane homography does not explain real motion: clicked points on cars and roadside objects are off the plane or move on their own. Mean errors (14.7 px at 19 frames) are pulled up by a few drifted points; the median stays near 2 px. Caveat: one annotator, 80 points, 9 clips usable at gaps 9 to 19 (in one clip every point was marked hidden after frame 5).
 
 ## E1c: lane-change tracker (`runs/E1c/vs_E1b.md`, `configs/E1c.yaml`): negative result, E1b stays final
 

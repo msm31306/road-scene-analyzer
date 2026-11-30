@@ -47,3 +47,4 @@ runs/E1c/E7/cache/
 # Report figures and deck contain dataset frames (TuSimple/BDD): keep local
 docs/report_figs/*.jpg
 docs/Road_Scene_Analyzer.pptx
+samples/*.mp4
