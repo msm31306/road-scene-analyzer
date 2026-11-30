@@ -186,3 +186,31 @@ def test_e8_config_and_calibrated_camera():
             c = yaml.safe_load(f)
         assert c['sx_m_per_px'] == pytest.approx(cfg['distance']['calib']['sx_m_per_px'], abs=1e-6)
         assert c['sy_m_per_px'] == pytest.approx(cfg['distance']['calib']['sy_m_per_px'], abs=1e-6)
+
+
+def _gd(fwd, lat, method='ground_plane'):
+    return {'distance_m': fwd, 'method': method, 'ground_m': fwd, 'lateral_m': lat, 'flags': []}
+
+
+def test_lead_gaps_same_lane_bumper_to_bumper():
+    cfg = {'distance': {'lane_width_m': 3.7, 'class_length_m': {'car': 4.5, 'bus': 12.0}, 'gap_max_m': 80}}
+    d = [_gd(30.0, 0.3), _gd(10.0, -0.4), _gd(20.0, 3.9), _gd(45.0, 0.1), _gd(12.0, 4.0)]
+    g = D.lead_gaps(d, ['car', 'bus', 'car', 'car', 'car'], cfg)
+    assert [x['lane'] for x in g] == [0, 0, 1, 0, 1]
+    assert g[1]['lead'] and not g[0]['lead']
+    assert g[1]['ahead'] == 0 and abs(g[1]['gap_m'] - (30.0 - 10.0 - 12.0)) < 1e-9    # bus length
+    assert g[0]['ahead'] == 3 and abs(g[0]['gap_m'] - (45.0 - 30.0 - 4.5)) < 1e-9
+    assert g[4]['ahead'] == 2 and abs(g[4]['gap_m'] - 3.5) < 1e-9
+    assert np.isnan(g[3]['gap_m']) and g[3]['ahead'] is None                            # nothing ahead
+    assert D.gap_label(g[0]) == 'gap 10 m' and D.gap_label(g[3]) == ''
+
+
+def test_lead_gaps_skips_size_prior_far_and_overlap():
+    cfg = {'distance': {'lane_width_m': 3.7, 'gap_max_m': 80, 'gap_from_max_m': 50}}    # default lengths
+    d = [_gd(10.0, 0.0), _gd(12.0, 0.2), _gd(90.0, 0.0), _gd(np.nan, np.nan, 'size_prior')]
+    g = D.lead_gaps(d, ['car'] * 4, cfg)
+    assert np.isnan(g[0]['gap_m']) and g[0]['overlap']  # 2 m apart minus 4.5 m length: no gap
+    assert g[2]['lane'] is None and g[3]['lane'] is None
+    assert np.isnan(g[1]['gap_m']) and not g[1]['overlap']   # the 90 m car is beyond gap_max_m
+    g = D.lead_gaps([_gd(60.0, 0.0), _gd(75.0, 0.0)], ['car', 'car'], cfg)
+    assert np.isnan(g[0]['gap_m']) and g[0]['lane'] == 0     # nearer car beyond gap_from_max_m: no label

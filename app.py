@@ -60,6 +60,7 @@ DISPLAY_WH = (960, 540)  # preview size sent to the browser; clicks are mapped b
 BOX_HEADERS = ['x', 'y', 'width', 'height']
 TABLE_COLS = ['x', 'y', 'width', 'height', 'proposal_label', 'proposal_score', 'predicted_class', 'score', 'distance',
               'status']
+GAP_COL = 'gap_to_vehicle_ahead'   # added after 'distance' only when the "Gap to car ahead" box is ticked
 NO_CALIB = 'n/a (uncalibrated camera)'
 CALIB_TOL_PX = 0.5   # slider values are rounded to 0.1 px; anything farther from the yaml is a changed camera
 VIDEO_MS_PER_FRAME = 115  # measured mean of video.run_video on this Mac (runs/E7 runtime), for the time note
@@ -253,6 +254,22 @@ def distance_text(d) -> str:
     if lab:
         return f"{lab} ({d['method'].replace('_', ' ')})"
     return 'n/a (' + (', '.join(f.replace('_', ' ') for f in d.get('flags', [])) or 'no estimate') + ')'
+
+
+def gap_text(g) -> str:
+    """Table text for one distance.lead_gaps dict."""
+    from rsa import distance
+    if np.isfinite(g.get('gap_m', np.nan)):
+        return distance.gap_label(g)
+    if g.get('lane') is None:
+        return 'n/a (no ground-plane position within 80 m)'
+    if g.get('overlap'):
+        return 'n/a (overlaps the box ahead)'
+    return 'none ahead in this lane'
+
+
+def join_labels(*parts) -> str:
+    return ', '.join(p for p in parts if p)
 
 
 def draw_distance_label(img, box, text, color=(255, 255, 255)):
@@ -530,10 +547,16 @@ def analyze(img, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
                     refs_dir, device, box_mode, hide_bg, det_thr, sw_thr, min_side, *vals)[:14]
 
 
-def analyze_ui(img, src_wh, df, *rest):
+def analyze_ui(img, src_wh, df, *rest, show_gaps=False):
     """analyze plus the phase 3 outputs: Explain dropdown, Grad-CAM image, Grad-CAM caption, explain state.
-    src_wh: (w, h) of the photo before normalization (from on_upload), needed for the distance rule."""
-    return _analyze(img, src_wh, df, *rest)
+    src_wh: (w, h) of the photo before normalization (from on_upload), needed for the distance rule.
+    show_gaps: add the gap to the vehicle ahead (labels, table column, status line)."""
+    return _analyze(img, src_wh, df, *rest, show_gaps=show_gaps)
+
+
+def analyze_ui_g(show_gaps, *args):
+    """UI entry: the "Gap to car ahead" checkbox first, then the analyze_ui inputs."""
+    return analyze_ui(*args, show_gaps=bool(show_gaps))
 
 
 def _explain_outputs(img, ex, obj_w, idx=None):
@@ -602,7 +625,7 @@ def on_box_select(img, ex, obj_w, evt: gr.SelectData):
 
 def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_stages,
              cfg_path, lane_w, obj_w, refs_dir, device,
-             box_mode, hide_bg, det_thr, sw_thr, min_side, *vals):
+             box_mode, hide_bg, det_thr, sw_thr, min_side, *vals, show_gaps=False):
     """Shared body of analyze / analyze_ui: the 14 analyze outputs followed by the explain dropdown,
     Grad-CAM image, Grad-CAM caption and explain state."""
     t_gui = time.perf_counter()
@@ -671,7 +694,8 @@ def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_s
     calibrated = calibrated and not horizon_off
     is_veh = ((fr.boxes['status'] == 'processed') & ~is_bg).values if len(fr.boxes) else np.zeros(0, bool)
     dist_col = ['' for _ in range(len(fr.boxes))]
-    n_metres = 0
+    gap_col = ['' for _ in range(len(fr.boxes))]
+    n_metres, lead_txt = 0, ''
     if len(fr.boxes) and is_veh.any():
         veh = fr.boxes[is_veh]
         if calibrated:
@@ -684,11 +708,16 @@ def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_s
                 dists = [{'distance_m': np.nan, 'method': 'none', 'flags': ['failed']}] * len(veh)
             timings_gui['gui.distances'] = (time.perf_counter() - t_d) * 1000
             from rsa import distance as distance_mod
+            gaps = (distance_mod.lead_gaps(dists, list(veh['predicted_class'].astype(str)), distance_cfg(cfg))
+                    if show_gaps else [{'gap_m': np.nan, 'lane': None, 'lead': False}] * len(dists))
             for j, (pos, r) in enumerate(zip(np.flatnonzero(is_veh), veh.itertuples())):
                 dist_col[pos] = distance_text(dists[j])
+                gap_col[pos] = gap_text(gaps[j])
                 lab = dist_label(dists[j])
                 n_metres += bool(lab)
-                draw_distance_label(overlay, (r.x, r.y, r.width, r.height), lab)
+                draw_distance_label(overlay, (r.x, r.y, r.width, r.height), join_labels(lab, distance_mod.gap_label(gaps[j])))
+                if gaps[j]['lead'] and lab:
+                    lead_txt = f'nearest vehicle in your lane: {lab} ahead'
         else:
             for pos in np.flatnonzero(is_veh):
                 dist_col[pos] = NO_CALIB
@@ -745,6 +774,11 @@ def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_s
             lines.append(badge('ok', f'Distances: {n_metres} of {int(is_veh.sum())} vehicles in metres, flat-road '
                                'ground plane of the calibrated TuSimple camera (runs/E8); "~ m*" = size prior '
                                'fallback. Approximate: about 1 px of box-bottom error is several metres far away.'))
+            if show_gaps:
+                lines.append(badge('info', 'Gaps: "gap N m" = bumper-to-bumper distance to the next vehicle ahead in the '
+                                   'same lane (lane from the lateral position, 3.7 m lanes, camera near its lane centre, '
+                                   'straight road; assumed class lengths; only from vehicles within 50 m)'
+                                   + (f'; {lead_txt}.' if lead_txt else '.')))
         else:
             why = (horizon_note(horizon_y) if horizon_off
                    else 'the photo was resized to 1280x720' if src_wh is not None and tuple(src_wh) != gh.PIPELINE_WH
@@ -783,7 +817,9 @@ def _analyze(img, src_wh, df, use_lanes, use_objects, use_signs, use_cnn, show_s
         for c in BOX_HEADERS:
             bt[c] = bt[c].astype(float).round(1)
     bt['distance'] = dist_col if len(bt) else []
-    bt = bt[TABLE_COLS]
+    bt[GAP_COL] = gap_col if len(bt) else []
+    cols = TABLE_COLS[:TABLE_COLS.index('distance') + 1] + [GAP_COL] + TABLE_COLS[TABLE_COLS.index('distance') + 1:]
+    bt = bt[cols if show_gaps else TABLE_COLS]
     st = pd.DataFrame([{'reference': s.get('ref_id'), 'status': s.get('status'), 'matches': s.get('n_matches'),
                         'inliers': pipeline._count(s.get('inliers'))} for s in fr.signs],
                       columns=['reference', 'status', 'matches', 'inliers'])
@@ -833,7 +869,12 @@ def on_stages(img, show, cam, cfg_path, lane_w, obj_w, device, *vals):
     return stage_images(img, cam, cfg, score)
 
 
-def load_example(path, mode, *rest):
+def load_example_g(show_gaps, path, mode, *rest):
+    """UI entry for an example click: the "Gap to car ahead" checkbox first, then the load_example inputs."""
+    return load_example(path, mode, *rest, show_gaps=bool(show_gaps))
+
+
+def load_example(path, mode, *rest, show_gaps=False):
     """Example click: load the sample, preload its boxes from samples/boxes.csv (used in Manual
     mode), analyze at once. Outputs: image, clicks, original (w, h), then the analyze_ui outputs."""
     img, msg, wh = load_image_wh(path, mode)
@@ -841,7 +882,7 @@ def load_example(path, mode, *rest):
     rows = SAMPLE_BOXES[SAMPLE_BOXES['image_id'].astype(str) == stem]
     boxes = [tuple(float(v) for v in r) for r in rows[BOX_HEADERS].itertuples(index=False)]
     df = boxes_frame(boxes)
-    out = list(analyze_ui(img, wh, df, *rest))
+    out = list(analyze_ui(img, wh, df, *rest, show_gaps=show_gaps))
     if isinstance(out[11], dict):  # manual mode leaves the table alone: show the sample boxes
         out[11] = df
     return (img, [], wh, *out)
@@ -852,6 +893,20 @@ def load_example(path, mode, *rest):
 ROTATIONS = [('No rotation', 0), ('Rotate right 90°', 90), ('Rotate left 90°', 270), ('Rotate 180°', 180)]
 FITS = [('Auto (letterbox if not 16:9)', 'auto'), ('Center crop to 16:9', 'crop'), ('Letterbox (pad) to 16:9', 'pad')]
 CAMERA_PROBE_FRAMES = (0, 10, 20)  # first-frame indices tried by choose_camera (camera then fixed for the clip)
+
+
+VIDEO_EXAMPLE_LABELS = {'video_traffic': 'Traffic (most cars)', 'video_lane_change': 'Lane changes',
+                        'video_highway': 'Easy highway'}
+
+
+def sample_videos() -> list:
+    """Sample clips for the Video tab: samples/video_*.mp4 (made by tools/make_sample_videos.py)."""
+    return sorted(glob.glob(os.path.join(SAMPLES_DIR, 'video_*.mp4')))
+
+
+def video_example_label(path) -> str:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return VIDEO_EXAMPLE_LABELS.get(stem, stem.replace('_', ' '))
 
 
 def video_time_note(max_frames, use_signs=False, sign_every=10):
@@ -904,7 +959,7 @@ def video_camera(frames, cfg, score):
     return base, 'tusimple_fallback', None
 
 
-def make_video_hook(cfg, refs, sign_every, use_signs, use_dist, stats):
+def make_video_hook(cfg, refs, sign_every, use_signs, use_dist, stats, use_gaps=False):
     """frame_hook for video.run_video: per-frame SIFT signs every sign_every frames (the image tab's code
     path, pipeline._sign_path; drawn until the next search and labeled untracked) and distance labels
     under tracked vehicles (only when the caller decided the camera is calibrated)."""
@@ -938,8 +993,12 @@ def make_video_hook(cfg, refs, sign_every, use_signs, use_dist, stats):
                 b = pd.DataFrame([{k: r[k] for k in ('x', 'y', 'width', 'height')} for r in veh])
                 ds = box_distances(b, [classes[r['label']] for r in veh], cfg, gh.PIPELINE_WH)
                 from rsa import distance as distance_mod
-                for r, d in zip(veh, ds):
-                    draw_distance_label(frame, (r['x'], r['y'], r['width'], r['height']), dist_label(d))
+                labs = [classes[r['label']] for r in veh]
+                gs = (distance_mod.lead_gaps(ds, labs, distance_cfg(cfg)) if use_gaps
+                      else [{'gap_m': np.nan}] * len(ds))
+                for r, d, g in zip(veh, ds, gs):
+                    draw_distance_label(frame, (r['x'], r['y'], r['width'], r['height']),
+                                        join_labels(dist_label(d), distance_mod.gap_label(g)))
                 stats['dist_ms'].append((time.perf_counter() - t0) * 1000)
         return frame
     return hook
@@ -951,8 +1010,15 @@ def _episodes(warn):
     return int(np.sum(w[1:] & ~w[:-1]) + (1 if len(w) and w[0] else 0))
 
 
+def on_video_g(use_gaps, path, every, max_frames, proposer, rot, fit, use_signs, sign_every, use_dist,
+               cfg_path, lane_w, obj_w, refs_dir, progress=gr.Progress()):
+    """UI entry: the "Gap to car ahead" checkbox first, then the on_video inputs."""
+    return on_video(path, every, max_frames, proposer, rot, fit, use_signs, sign_every, use_dist,
+                    cfg_path, lane_w, obj_w, refs_dir, progress=progress, use_gaps=bool(use_gaps))
+
+
 def on_video(path, every, max_frames, proposer, rot, fit, use_signs, sign_every, use_dist,
-             cfg_path, lane_w, obj_w, refs_dir, progress=gr.Progress()):
+             cfg_path, lane_w, obj_w, refs_dir, progress=gr.Progress(), use_gaps=False):
     """Video tab: annotate an uploaded clip. Outputs: annotated mp4, [tracks CSV, frames CSV], summary HTML,
     track table."""
     if not path:
@@ -977,7 +1043,8 @@ def on_video(path, every, max_frames, proposer, rot, fit, use_signs, sign_every,
             cfg['ldw']['threshold_m'] = float('inf')  # banner never fires; the offset readout stays for reference
         refs = get_refs(refs_dir, cfg) if use_signs else None
         stats: dict = {}
-        hook = make_video_hook(cfg, refs, sign_every, bool(use_signs), bool(use_dist) and calibrated, stats)
+        hook = make_video_hook(cfg, refs, sign_every, bool(use_signs), bool(use_dist) and calibrated, stats,
+                               use_gaps=bool(use_gaps))
         out_dir = tempfile.mkdtemp(prefix='rsa_video_')
         out_path = os.path.join(out_dir, 'annotated.mp4')
 
@@ -1105,6 +1172,7 @@ def build_ui():
                             t_cnn = gr.Checkbox(bool(BASE_CFG['lane'].get('patch_filter', True)),
                                                 label='CNN filter', min_width=80)
                             hide_bg = gr.Checkbox(True, label='Hide background boxes', min_width=80)
+                            t_gaps = gr.Checkbox(False, label='Gap to car ahead', min_width=80)
                         run_btn = gr.Button('Analyze', variant='primary', size='lg', elem_id='rsa-analyze')
                         status = gr.HTML()
                     with gr.Column(scale=3, min_width=420):
@@ -1195,6 +1263,10 @@ def build_ui():
                     with gr.Column(scale=2, min_width=320):
                         v_in = gr.Video(sources=['upload'], include_audio=True, format=None,
                                         label='Video (drag and drop)', height=260)
+                        v_examples = sample_videos()
+                        v_ex = gr.Examples(examples=[[p] for p in v_examples], inputs=[v_in],
+                                           example_labels=[video_example_label(p) for p in v_examples],
+                                           label='Sample videos: click one to process it') if v_examples else None
                         with gr.Row():
                             v_rot = gr.Radio(ROTATIONS, value=0, label='Rotation (sideways phone clips)')
                         v_btn = gr.Button('Process video', variant='primary', size='lg')
@@ -1213,6 +1285,7 @@ def build_ui():
                                 v_signs = gr.Checkbox(True, label='Signs (SIFT, per frame, untracked)')
                                 v_sign_every = gr.Slider(1, 60, value=10, step=1, label='Sign search every K frames')
                             v_dist = gr.Checkbox(True, label='Distances in metres (TuSimple-size footage only)')
+                            v_gaps = gr.Checkbox(False, label='Gap to car ahead (same lane, needs distances)')
                         v_status = gr.HTML()
                     with gr.Column(scale=3, min_width=420):
                         v_out = gr.Video(label='Annotated video', interactive=False, height=420, format=None)
@@ -1236,12 +1309,12 @@ def build_ui():
         load_ins = [upload, norm_mode, rot_state, *sliders]
         # A new photo starts unrotated; the rotate buttons turn it and re-run everything.
         upload.upload(lambda: 0, None, rot_state).then(on_upload, load_ins, load_outs
-                                                       ).then(analyze_ui, analyze_inputs, results)
-        norm_mode.change(on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
+                                                       ).then(analyze_ui_g, [t_gaps, *analyze_inputs], results)
+        norm_mode.change(on_upload, load_ins, load_outs).then(analyze_ui_g, [t_gaps, *analyze_inputs], results)
         rot_l.click(lambda r: (r - 90) % 360, rot_state, rot_state).then(
-            on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
+            on_upload, load_ins, load_outs).then(analyze_ui_g, [t_gaps, *analyze_inputs], results)
         rot_r.click(lambda r: (r + 90) % 360, rot_state, rot_state).then(
-            on_upload, load_ins, load_outs).then(analyze_ui, analyze_inputs, results)
+            on_upload, load_ins, load_outs).then(analyze_ui_g, [t_gaps, *analyze_inputs], results)
         for s in sliders:
             s.change(on_redraw, [img_state, click_state, boxes_df, *sliders], [prev, geo_note], show_progress='hidden')
         boxes_df.input(on_redraw, [img_state, click_state, boxes_df, *sliders], [prev, geo_note], show_progress='hidden')
@@ -1250,16 +1323,17 @@ def build_ui():
         auto_btn.click(on_auto, [img_state, *sliders], [*sliders, geo_msg])
         reset_btn.click(on_reset_camera, None, sliders)
         save_btn.click(on_save_camera, sliders, geo_msg)
-        run_btn.click(analyze_ui, analyze_inputs, results)
+        run_btn.click(analyze_ui_g, [t_gaps, *analyze_inputs], results)
+        t_gaps.input(analyze_ui_g, [t_gaps, *analyze_inputs], results)
         # Changing what is shown re-runs Analyze (detector proposals are cached per image, so cheap).
-        box_mode.input(analyze_ui, analyze_inputs, results)
-        hide_bg.input(analyze_ui, analyze_inputs, results)
+        box_mode.input(analyze_ui_g, [t_gaps, *analyze_inputs], results)
+        hide_bg.input(analyze_ui_g, [t_gaps, *analyze_inputs], results)
         show_stages.input(on_stages, [img_state, show_stages, cam_state, cfg_path, lane_w, obj_w, device, *sliders],
                           stage_panels)
 
         if ex is not None:
             # Wire the example click ourselves so the handler also receives the toggles and settings.
-            ex.load_input_event.then(lambda: 0, None, rot_state).then(load_example, [upload, norm_mode, *toggles, *settings, *auto, *sliders],
+            ex.load_input_event.then(lambda: 0, None, rot_state).then(load_example_g, [t_gaps, upload, norm_mode, *toggles, *settings, *auto, *sliders],
                                      [img_state, click_state, src_state, *results])
 
         # Grad-CAM: a click on a result row or a pick in the dropdown explains that box.
@@ -1270,8 +1344,10 @@ def build_ui():
         v_ins = [v_in, v_every, v_max, v_prop, v_rot, v_fit, v_signs, v_sign_every, v_dist,
                  cfg_path, lane_w, obj_w, refs_dir]
         v_outs = [v_out, v_files, v_status, v_tracks]
-        v_in.upload(on_video, v_ins, v_outs)
-        v_btn.click(on_video, v_ins, v_outs)
+        v_in.upload(on_video_g, [v_gaps, *v_ins], v_outs)
+        if v_ex is not None:
+            v_ex.load_input_event.then(on_video_g, [v_gaps, *v_ins], v_outs)
+        v_btn.click(on_video_g, [v_gaps, *v_ins], v_outs)
         for c in (v_max, v_signs, v_sign_every):
             c.change(video_time_note, [v_max, v_signs, v_sign_every], v_note, show_progress='hidden')
     return demo

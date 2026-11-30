@@ -228,6 +228,9 @@ def estimate_distances(boxes, labels, cfg, camera, image_wh=None) -> list[dict]
     # flags: outside_ground_plane, beyond_calibrated_range, truncated_bottom, truncated_top, unknown_class_height,
     # high_variance_class, camera_mismatch (method 'none')
 def distance_label(d) -> str
+def lead_gaps(dists, labels, cfg) -> list[dict]   # GUI: {lane (round(lateral/lane_width), 0 = ego), ahead, gap_m, overlap, lead}
+    # gap_m = forward(ahead) - forward(self) - class_length_m[self]; ground-plane only, <= gap_max_m (80); from <= gap_from_max_m (50)
+def gap_label(g) -> str                          # 'gap 12 m' or ''
 def run_e8(cfg, limit=None) -> dict              # runs/E8/*
 ```
 

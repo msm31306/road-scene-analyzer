@@ -221,6 +221,13 @@ team checked or changed). It is the source for the report's AI Usage Statement.
 * Drop a photo (or click an example): **Analyze runs by itself on upload**, no clicks needed. The result
   overlay, bird's-eye view, box table, sign matches, timings and downloads (geometry JSON, predictions CSV) are
   rendered by `rsa.pipeline.run` + `rsa.pipeline.export`, the same code as `main.py predict`.
+* **Gap to the vehicle ahead** (optional, "Gap to car ahead" checkbox in both tabs, off by default; `rsa.distance.lead_gaps`, calibrated camera only): each vehicle within 50 m gets
+  `gap N m`, the bumper-to-bumper distance to the next vehicle ahead in the same lane (lane = lateral position / 3.7 m,
+  assumed class lengths `distance.class_length_m`), in the box label and the `gap_to_vehicle_ahead` column; the status
+  line names the nearest vehicle in your lane. Not evaluated (no ground-truth gaps): a display feature.
+* **Video tab sample clips**: `samples/video_traffic.mp4`, `video_lane_change.mp4`, `video_highway.mp4` (10 TuSimple
+  test clips each, chosen by rule; make them with `.venv/bin/python tools/make_sample_videos.py`, gitignored).
+  Click one to process it.
 * Input normalization: EXIF orientation is applied (`PIL.ImageOps.exif_transpose`), then the photo is scaled to
   cover 1280x720 and center-cropped to 16:9 (optional: pad). Crop is the default because black pad bars are strong
   straight edges that would mislead the edge detector and the vanishing point estimate.

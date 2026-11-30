@@ -396,6 +396,57 @@ def estimate_distances(boxes, labels, cfg, camera, image_wh=None):
     return out
 
 
+DEFAULT_CLASS_LENGTH_M = {'car': 4.5, 'bus': 12.0, 'motorcycle': 2.2, 'truck': 7.0}
+
+
+def lead_gaps(dists, labels, cfg):
+    """Gap from each vehicle to the vehicle in front of it in the same lane (GUI feature).
+
+    Inputs: dists from estimate_distances (same order as labels), labels (N,) class names, cfg with a
+    `distance` block. Lane of a vehicle = round(lateral_m / lane_width_m): 0 is the ego lane, -1 left,
+    +1 right (ASSUMPTION: the camera sits near the centre of its lane and the road is straight).
+    Only ground-plane estimates within gap_max_m are used (the size prior has no lateral position), and a
+    gap is given only from vehicles within gap_from_max_m.
+    The box bottom is the rear of a vehicle, so the bumper-to-bumper gap from vehicle A to the next
+    vehicle B ahead in its lane = forward(B) - forward(A) - length(A) (class length ASSUMED); a value <= 0
+    (overlapping or duplicate boxes, or a length error) gives no gap and overlap=True.
+    Output: list of N dicts {lane (int or None), ahead (index of the vehicle ahead or None),
+    gap_m (float, nan when there is no vehicle ahead or an overlap), overlap (bool), lead (True for the nearest
+    vehicle in the ego lane)}."""
+    dc = cfg['distance']
+    lane_w = float(dc.get('lane_width_m', 3.7))
+    lengths = dc.get('class_length_m', DEFAULT_CLASS_LENGTH_M)
+    max_m = float(dc.get('gap_max_m', 80.0))
+    from_m = float(dc.get('gap_from_max_m', 50.0))
+    out = [{'lane': None, 'ahead': None, 'gap_m': float('nan'), 'overlap': False, 'lead': False} for _ in dists]
+    lanes = {}
+    for i, d in enumerate(dists):
+        f, lat = d.get('ground_m', np.nan), d.get('lateral_m', np.nan)
+        if d.get('method') != 'ground_plane' or not (np.isfinite(f) and np.isfinite(lat)) or f > max_m:
+            continue
+        k = int(np.round(lat / lane_w))
+        out[i]['lane'] = k
+        lanes.setdefault(k, []).append(i)
+    for k, idx in lanes.items():
+        idx = sorted(idx, key=lambda i: dists[i]['ground_m'])
+        if k == 0:
+            out[idx[0]]['lead'] = True
+        for a, b in zip(idx[:-1], idx[1:]):
+            if dists[a]['ground_m'] > from_m:      # far boxes crowd and 1 px is metres there: no gap label
+                continue
+            ln = float(lengths.get(str(labels[a]), DEFAULT_CLASS_LENGTH_M['car']))
+            out[a]['ahead'] = b
+            gap = dists[b]['ground_m'] - dists[a]['ground_m'] - ln
+            out[a]['gap_m'] = gap if gap > 0 else float('nan')     # <= 0: boxes overlap or duplicate, no gap
+            out[a]['overlap'] = gap <= 0
+    return out
+
+
+def gap_label(g) -> str:
+    """Overlay / table text for one lead_gaps dict: 'gap 12 m' or ''."""
+    return f"gap {g['gap_m']:.0f} m" if np.isfinite(g.get('gap_m', np.nan)) else ''
+
+
 def distance_label(d) -> str:
     """Short overlay text for one estimate_distances dict, e.g. '23 m' or '~41 m*' (size prior) or ''."""
     if not np.isfinite(d.get('distance_m', np.nan)):

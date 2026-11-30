@@ -146,6 +146,9 @@ distance:
   focal_px: null            # null = f recovered from the metric homography (calib); a number overrides (an ASSUMED f)
   class_height_m: {car: 1.5, bus: 3.2, motorcycle: 1.4, truck: 3.0}  # ASSUMPTIONS: typical heights (sedan 1.45, SUV 1.7; US transit bus 3.0-3.3; motorcycle WITH rider, as COCO boxes include the rider; truck = pickup 1.9 .. semi 4.1)
   high_variance_classes: [truck]
+  class_length_m: {car: 4.5, bus: 12.0, motorcycle: 2.2, truck: 7.0}  # ASSUMPTIONS: typical lengths, only for the GUI gap to the car ahead (gap = rear-to-rear spacing minus the nearer vehicle's length)
+  gap_max_m: 80             # vehicles farther than this are ignored by the gap feature
+  gap_from_max_m: 50        # a gap is shown only from vehicles within this distance (1 px of box bottom is metres far away; far boxes crowd)
   max_distance_m: 150       # ground points farther than this are flagged outside_ground_plane (1 px = several m there)
   edge_tol_px: 2.0          # box within this of the image top / bottom = truncated
   measure:                  # dash-period measurement (fixed on a 150-frame TRAIN sample before the run, never on test)

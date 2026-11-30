@@ -180,3 +180,24 @@ def test_horizon_mismatch_flags_other_camera_only():
     shifted[:-200] = img[200:]                       # same road, horizon moved up by 200 px
     off2, vy2 = app.horizon_mismatch([shifted])
     assert off2                                       # moved horizon, or no VP found: no metres
+
+
+def test_sample_video_labels():
+    assert app.video_example_label('samples/video_lane_change.mp4') == 'Lane changes'
+    assert app.video_example_label('x/video_new_one.mp4') == 'video new one'
+    assert all(p.endswith('.mp4') and os.path.basename(p).startswith('video_') for p in app.sample_videos())
+
+
+@need_weights
+def test_gap_column_only_when_ticked():
+    img, _, wh = app.load_image_wh(os.path.join(ROOT, 'samples', 'road_01.jpg'), 'crop')
+    boxes = app.SAMPLE_BOXES[app.SAMPLE_BOXES['image_id'] == 'road_01'][app.BOX_HEADERS]
+    df = app.boxes_frame([tuple(r) for r in boxes.itertuples(index=False)])
+    args = (img, wh, df, True, True, False, True, False, *REAL, 'manual', True, 0.4, 0.9, 16, *VALS)
+    off = app.analyze_ui_g(False, *args)
+    on = app.analyze_ui_g(True, *args)
+    assert list(off[3].columns) == app.TABLE_COLS and app.GAP_COL not in off[3].columns
+    cols = list(on[3].columns)
+    assert cols[cols.index('distance') + 1] == app.GAP_COL
+    assert (on[3]['distance'] == off[3]['distance']).all()     # distances unchanged by the toggle
+    assert 'Gaps:' in on[2] and 'Gaps:' not in off[2]
